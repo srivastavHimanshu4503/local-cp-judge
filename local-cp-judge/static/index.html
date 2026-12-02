@@ -157,6 +157,10 @@
           </button>
         </div>
         <div class="statement-header-actions">
+          <button id="btn-open-importer" class="btn btn-xs btn-outline-subtle" style="display: none;" title="Import or Paste Question Statement &amp; Samples">
+            <i data-lucide="download"></i>
+            <span>Import Q</span>
+          </button>
           <button id="btn-toggle-pdf" class="btn btn-xs btn-outline-subtle btn-view-pdf" style="display: none;" title="Switch between Dark Markdown and original PDF">
             <i data-lucide="file-text"></i>
             <span>View PDF</span>
@@ -530,6 +534,25 @@
                   <i data-lucide="check-square"></i>
                   <span>Checklist</span>
                 </button>
+              </div>
+
+              <!-- Practice Submit Follow-Up Bar (Copy & Submit Externally, Verify CF Handle Verdict, Stress vs Original) -->
+              <div id="lc-practice-submit-bar" class="lc-practice-submit-bar" style="display: none;">
+                <div class="practice-submit-actions">
+                  <button type="button" id="btn-submit-external" class="btn btn-xs btn-judge-all" title="Copy your workspace code to clipboard and open the online judge Submit page">
+                    <i data-lucide="external-link"></i>
+                    <span>Copy &amp; Submit on Judge</span>
+                  </button>
+                  <button type="button" id="btn-verify-cf-verdict" class="btn btn-xs btn-outline-subtle" title="Check your Codeforces handle via public API and mark AC if accepted">
+                    <i data-lucide="refresh-cw"></i>
+                    <span>Verify CF Verdict</span>
+                  </button>
+                  <button type="button" id="btn-stress-vs-original" class="btn btn-xs btn-outline-subtle" title="Fuzz-test your workspace solution against your original saved solution">
+                    <i data-lucide="crosshair"></i>
+                    <span>Stress vs Original</span>
+                  </button>
+                </div>
+                <span id="practice-submit-msg" class="practice-submit-msg" style="display: none;"></span>
               </div>
 
               <!-- Verdict Header: Status + Metrics -->
@@ -1035,6 +1058,15 @@
           </button>
         </div>
 
+        <div class="practice-cf-handle-row">
+          <label for="cf-handle-input" class="cf-handle-label">Codeforces Handle (Verdict Auto-Sync):</label>
+          <input type="text" id="cf-handle-input" class="practice-folder-input" placeholder="e.g. tourist or your_handle">
+          <button type="button" id="btn-sync-cf-verdicts" class="btn btn-outline-subtle" title="Fetch accepted Codeforces submissions and mark checklist AC automatically">
+            <i data-lucide="check-circle-2"></i>
+            <span>Sync CF Verdicts</span>
+          </button>
+        </div>
+
         <div id="practice-modal-status" class="practice-modal-status" style="display: none;"></div>
         <div id="practice-folders-list" class="practice-folders-list"></div>
       </div>
@@ -1048,8 +1080,64 @@
             <i data-lucide="sparkles"></i>
             <span>Sync CF Titles &amp; Tags</span>
           </button>
+          <button type="button" id="btn-fetch-all-cses" class="btn btn-outline-subtle" title="Scrape &amp; cache all open CSES statements &amp; examples offline">
+            <i data-lucide="download-cloud"></i>
+            <span>Fetch All CSES</span>
+          </button>
         </div>
         <button type="button" id="btn-close-practice-done" class="btn btn-outline-subtle">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Import / Paste Problem Statement & Bookmarklet Modal -->
+  <div id="import-statement-modal" class="modal-backdrop" style="display: none;">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div class="modal-title">
+          <i data-lucide="download"></i>
+          <span>Import / Paste Question Statement &amp; Samples</span>
+        </div>
+        <button id="btn-close-import-modal" class="btn-icon" title="Close">
+          <i data-lucide="x"></i>
+        </button>
+      </div>
+      <div class="modal-body modal-body-tall">
+        <div class="import-bookmarklet-box">
+          <div class="import-section-title">Option 1: 1-Click Bookmarklet (Best for Codeforces)</div>
+          <p class="practice-modal-intro" style="margin-bottom: 8px;">
+            Drag the button below onto your Chrome/Edge Bookmarks Bar. Whenever you view a problem on Codeforces in your browser, click it once to send the full HTML question &amp; sample tests directly into Local CP Judge:
+          </p>
+          <div class="import-bookmarklet-actions">
+            <a id="bookmarklet-drag-link" class="btn btn-judge-all" href="#">Send to Local CP Judge</a>
+            <button type="button" id="btn-copy-bookmarklet" class="btn btn-outline-subtle">
+              <i data-lucide="copy"></i>
+              <span>Copy Bookmarklet URL</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="import-paste-box">
+          <div class="import-section-title">Option 2: Quick Paste Question Text or HTML</div>
+          <p class="practice-modal-intro" style="margin-bottom: 8px;">
+            Or open the question page, press <code>Ctrl+A</code> then <code>Ctrl+C</code> (or copy <code>.problem-statement</code> HTML), paste below, and save:
+          </p>
+          <textarea id="import-statement-textarea" class="import-statement-textarea" placeholder="Paste full Codeforces problem text (Ctrl+A, Ctrl+C from browser) or HTML here..."></textarea>
+          <div id="import-modal-status" class="practice-modal-status" style="display: none; margin-top: 8px;"></div>
+        </div>
+      </div>
+      <div class="modal-footer checklist-modal-footer">
+        <button type="button" id="btn-open-current-ext" class="btn btn-outline-subtle">
+          <i data-lucide="external-link"></i>
+          <span>Open Question in Browser</span>
+        </button>
+        <div class="practice-footer-actions">
+          <button type="button" id="btn-close-import-cancel" class="btn btn-outline-subtle">Cancel</button>
+          <button type="button" id="btn-save-imported-statement" class="btn btn-judge-all">
+            <i data-lucide="check"></i>
+            <span>Save Statement &amp; Samples</span>
+          </button>
+        </div>
       </div>
     </div>
   </div>

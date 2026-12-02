@@ -12,6 +12,7 @@ local-cp-judge/build/
 local-cp-judge/user_workspaces/
 local-cp-judge/practice_cache/
 local-cp-judge/linked_practice_folders.json
+local-cp-judge/practice_settings.json
 **/.build/
 **/.cph/
 *.exe

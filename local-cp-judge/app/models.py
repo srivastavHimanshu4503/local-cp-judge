@@ -110,6 +110,10 @@ class ProblemMeta(BaseModel):
         default_factory=list,
         description="Algorithm/topic tags associated with this problem"
     )
+    cf_contest_id: Optional[str] = Field(default=None, description="Codeforces contest ID, e.g. '1904'")
+    cf_index: Optional[str] = Field(default=None, description="Codeforces problem index, e.g. 'A'")
+    cf_submit_url: Optional[str] = Field(default=None, description="Direct submission URL on external judge")
+    has_cached_statement: bool = Field(default=False, description="True if full HTML statement is cached locally")
 
 
 class ContestMeta(BaseModel):
@@ -398,3 +402,47 @@ class FetchStatementResult(BaseModel):
     cf_blocked: bool = Field(default=False)
     message: str = Field(default="")
     problem: Optional[ProblemMeta] = Field(default=None)
+
+
+class PracticeSettings(BaseModel):
+    """Persistent user preferences for local CP practice integration."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    cf_handle: str = Field(default="", description="Codeforces handle for tracking accepted submissions")
+
+
+class ImportStatementSample(BaseModel):
+    input: str = Field(default="")
+    output: str = Field(default="")
+
+
+class ImportStatementRequest(BaseModel):
+    """Payload to import a question statement & sample tests from browser bookmarklet or pasted text."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    contest_id: Optional[str] = Field(default=None)
+    problem_id: Optional[str] = Field(default=None)
+    url: Optional[str] = Field(default=None)
+    title: Optional[str] = Field(default=None)
+    statement_html: Optional[str] = Field(default=None)
+    raw_text: Optional[str] = Field(default=None)
+    samples: list[ImportStatementSample] = Field(default_factory=list)
+
+
+class CfSolvedProblemItem(BaseModel):
+    contest_id: str
+    problem_id: str
+    cf_key: str
+    submission_id: int
+    submission_url: str
+    lang: str = ""
+    time_consumed_ms: int = 0
+    memory_consumed_kb: int = 0
+
+
+class CfVerdictSyncResponse(BaseModel):
+    success: bool = Field(default=False)
+    handle: str = Field(default="")
+    total_cf_solved_keys: int = Field(default=0)
+    matched_problems: list[CfSolvedProblemItem] = Field(default_factory=list)
+    message: str = Field(default="")

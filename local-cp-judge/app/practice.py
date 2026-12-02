@@ -3,7 +3,6 @@ from __future__ import annotations
 import html as html_lib
 import json
 import re
-import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -11,9 +10,13 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app.models import (
+    CfSolvedProblemItem,
+    CfVerdictSyncResponse,
     ContestMeta,
     FetchStatementResult,
+    ImportStatementRequest,
     LinkedPracticeFolderItem,
+    PracticeSettings,
     ProblemMeta,
     TestCaseInfo,
 )
@@ -49,6 +52,18 @@ DEFAULT_PRACTICE_CANDIDATES = [
     r"E:\CP Practice",
 ]
 
+CSES_ALIASES = {
+    "shortestpath1": "shortestroutes1",
+    "shortestpath2": "shortestroutes2",
+    "sum": "slidingwindowsum",
+    "minimum": "slidingwindowminimum",
+    "xor": "slidingwindowxor",
+    "or": "slidingwindowor",
+    "distinctvalues": "slidingwindowdistinctvalues",
+    "mode": "slidingwindowmode",
+    "mex": "slidingwindowmex",
+}
+
 
 def _slugify(raw: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9]+", "-", (raw or "").strip().lower()).strip("-")
@@ -61,6 +76,20 @@ def _slugify_problem_id(stem: str) -> str:
     return slug or "problem"
 
 
+def _norm_title_key(title: str) -> str:
+    """Normalizes problem title for matching CF/CSES problem names across underscores & Roman numerals."""
+    s = (title or "").lower().replace("_", " ").replace("-", " ")
+    # Map trailing Roman numerals to digits for consistent matching (e.g. 'II' -> '2')
+    tokens = []
+    roman_map = {"i": "1", "ii": "2", "iii": "3", "iv": "4", "v": "5"}
+    for tok in re.split(r"[^a-z0-9]+", s):
+        if not tok:
+            continue
+        tokens.append(roman_map.get(tok, tok))
+    joined = "".join(tokens)
+    return CSES_ALIASES.get(joined, joined)
+
+
 def is_practice_contest_id(contest_id: str) -> bool:
     return bool(contest_id and contest_id.startswith(PRACTICE_PREFIX))
 
@@ -69,42 +98,86 @@ class PracticeRegistry:
     """
     Manages linked local CP practice root folders (e.g. E:\\CP Practice) in read-only
     / copy-on-edit mode. Never writes any files into linked user practice directories.
-    Caches materialized .cph sample tests and optional CF metadata under practice_cache/.
+    Caches materialized .cph sample tests, CSES open HTML statements, browser-imported CF
+    statements, and CF API metadata cleanly under practice_cache/.
     """
 
     def __init__(self, base_dir: Path) -> None:
         self.base_dir = base_dir
         self.config_file = base_dir / "linked_practice_folders.json"
+        self.settings_file = base_dir / "practice_settings.json"
         self.cache_dir = base_dir / "practice_cache"
         self.cf_cache_file = self.cache_dir / "cf_problemset_cache.json"
+        self.cses_cache_file = self.cache_dir / "cses_problemset_cache.json"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._sheets_by_id: dict[str, ContestMeta] = {}
         self._folder_stats: dict[str, tuple[int, int]] = {}
-        self._cf_cache: Optional[dict[str, dict[str, Any]]] = None
+        self._cf_cache: Optional[dict[str, Any]] = None
+        self._cses_cache: Optional[dict[str, dict[str, str]]] = None
         self._initialized = False
 
-    def _load_cf_cache(self) -> dict[str, dict[str, Any]]:
-        if self._cf_cache is not None:
+    def get_settings(self) -> PracticeSettings:
+        if self.settings_file.exists() and self.settings_file.is_file():
+            try:
+                raw = json.loads(self.settings_file.read_text(encoding="utf-8", errors="replace"))
+                return PracticeSettings.model_validate(raw)
+            except Exception:
+                pass
+        return PracticeSettings()
+
+    def save_settings(self, settings: PracticeSettings) -> PracticeSettings:
+        self.settings_file.write_text(settings.model_dump_json(indent=2), encoding="utf-8")
+        return settings
+
+    def _load_cf_cache(self) -> dict[str, Any]:
+        if self._cf_cache is not None and "by_key" in self._cf_cache:
             return self._cf_cache
         if self.cf_cache_file.exists() and self.cf_cache_file.is_file():
             try:
                 data = json.loads(self.cf_cache_file.read_text(encoding="utf-8", errors="replace"))
                 if isinstance(data, dict):
-                    self._cf_cache = data
+                    if "by_key" in data:
+                        self._cf_cache = data
+                    else:
+                        # Upgrade legacy flat map cleanly in-memory
+                        self._cf_cache = {"by_key": data, "by_title": {}}
                     return self._cf_cache
             except Exception:
                 pass
-        self._cf_cache = {}
+        self._cf_cache = {"by_key": {}, "by_title": {}}
         return self._cf_cache
 
-    def _save_cf_cache(self, mapping: dict[str, dict[str, Any]]) -> None:
+    def _save_cf_cache(self, payload: dict[str, Any]) -> None:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self._cf_cache = mapping
-        self.cf_cache_file.write_text(json.dumps(mapping), encoding="utf-8")
+        self._cf_cache = payload
+        self.cf_cache_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    def _load_cses_cache(self) -> dict[str, dict[str, str]]:
+        if self._cses_cache is not None:
+            return self._cses_cache
+        if self.cses_cache_file.exists() and self.cses_cache_file.is_file():
+            try:
+                data = json.loads(self.cses_cache_file.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(data, dict):
+                    self._cses_cache = data
+                    return self._cses_cache
+            except Exception:
+                pass
+        self._cses_cache = {}
+        return self._cses_cache
+
+    def _save_cses_cache(self, mapping: dict[str, dict[str, str]]) -> None:
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._cses_cache = mapping
+        self.cses_cache_file.write_text(json.dumps(mapping), encoding="utf-8")
 
     def get_linked_paths(self) -> list[str]:
         if not self.config_file.exists():
-            defaults = [str(Path(p).resolve()) for p in DEFAULT_PRACTICE_CANDIDATES if Path(p).exists() and Path(p).is_dir()]
+            defaults = [
+                str(Path(p).resolve())
+                for p in DEFAULT_PRACTICE_CANDIDATES
+                if Path(p).exists() and Path(p).is_dir()
+            ]
             self._save_linked_paths(defaults)
             return defaults
         try:
@@ -132,6 +205,11 @@ class PracticeRegistry:
 
     def ensure_scanned(self) -> None:
         if not self._initialized:
+            # Auto-warm CF and CSES caches if completely absent (fail-safe offline)
+            if not self.cf_cache_file.exists():
+                self.enrich_from_cf_api(force_refresh=False, rescan=False)
+            if not self.cses_cache_file.exists():
+                self.enrich_from_cses_list(force_refresh=False, rescan=False)
             self.rescan_all()
 
     def link_folder(self, folder_path: str) -> LinkedPracticeFolderItem:
@@ -154,8 +232,9 @@ class PracticeRegistry:
         )
 
     def unlink_folder(self, folder_path: str) -> bool:
-        target = str(Path((folder_path or "").strip()).resolve()).lower() if (folder_path or "").strip() else ""
-        raw_lower = (folder_path or "").strip().lower()
+        raw_clean = (folder_path or "").strip()
+        target = str(Path(raw_clean).resolve()).lower() if raw_clean else ""
+        raw_lower = raw_clean.lower()
         paths = self.get_linked_paths()
         new_paths = [p for p in paths if p.lower() != target and p.lower() != raw_lower]
         changed = len(new_paths) != len(paths)
@@ -186,7 +265,6 @@ class PracticeRegistry:
     def _index_cph_prob_files(self, root_dir: Path) -> dict[str, dict[str, Any]]:
         """
         Builds a lookup map of all VS Code CPH .prob files beneath root_dir without modifying anything.
-        Handles files moved between subfolders (e.g. CSES/.cph/ storing CSES/DP/coin_combinations_1.cpp).
         """
         by_src_path: dict[str, dict[str, Any]] = {}
         by_filename: dict[str, dict[str, Any]] = {}
@@ -250,27 +328,51 @@ class PracticeRegistry:
         stem_lower = stem.lower()
         if stem_lower in prob_index["by_stem"]:
             return prob_index["by_stem"][stem_lower]
-        # Tolerate minor singular/plural difference like coin_combination_1 vs coin_combinations_1
         for k, v in prob_index["by_stem"].items():
             if k.rstrip("s") == stem_lower.rstrip("s"):
                 return v
         return None
+
+    def _lookup_cses_task(self, title_candidate: str, cses_cache: dict[str, dict[str, str]]) -> Optional[dict[str, str]]:
+        if not cses_cache:
+            return None
+        key = _norm_title_key(title_candidate)
+        if key in cses_cache:
+            return cses_cache[key]
+        if key.rstrip("s") in cses_cache:
+            return cses_cache[key.rstrip("s")]
+        if f"{key}s" in cses_cache:
+            return cses_cache[f"{key}s"]
+        return None
+
+    def _lookup_cf_by_title(self, title_candidate: str, cf_cache: dict[str, Any]) -> Optional[dict[str, Any]]:
+        by_title = cf_cache.get("by_title") or {}
+        key = _norm_title_key(title_candidate)
+        if key in by_title:
+            return by_title[key]
+        # Strip punctuation aggressively (keep alphanumeric only) as fallback
+        alnum = re.sub(r"[^a-z0-9]+", "", (title_candidate or "").lower())
+        return by_title.get(alnum)
 
     def _parse_problem_identity(
         self,
         stem: str,
         rel_parts: tuple[str, ...],
         prob_data: Optional[dict[str, Any]],
-        cf_cache: dict[str, dict[str, Any]],
+        cf_cache: dict[str, Any],
+        cses_cache: dict[str, dict[str, str]],
     ) -> dict[str, Any]:
-        """Extracts short_name, title, platform, external_url, CF rating & tags from filename & caches."""
+        """Extracts short_name, title, platform, external_url, submit URL, CF rating & tags."""
         platform = "local"
         external_url: Optional[str] = None
+        cf_contest_id: Optional[str] = None
+        cf_index: Optional[str] = None
+        cf_submit_url: Optional[str] = None
         rating: Optional[int] = None
         tags: list[str] = []
 
-        # Detect CSES folder hierarchy
-        if any(part.lower() == "cses" for part in rel_parts):
+        is_cses_folder = any(part.lower() == "cses" for part in rel_parts)
+        if is_cses_folder:
             platform = "cses"
             external_url = "https://cses.fi/problemset/"
 
@@ -281,6 +383,9 @@ class PracticeRegistry:
             elif "cses.fi" in external_url.lower():
                 platform = "cses"
 
+        by_key = cf_cache.get("by_key") or {}
+
+        # 1. Explicit Codeforces ContestId + Index in filename (e.g. A_1834, A_1866_Ambitious_Kid)
         cf_match = CF_FILENAME_RE.match(stem)
         if cf_match:
             cf_idx = cf_match.group(1).upper()
@@ -288,17 +393,19 @@ class PracticeRegistry:
             raw_title = (cf_match.group(3) or "").strip()
             cf_key = f"{cf_cid}{cf_idx}"
             platform = "codeforces"
+            cf_contest_id = cf_cid
+            cf_index = cf_idx
             external_url = external_url or f"https://codeforces.com/problemset/problem/{cf_cid}/{cf_idx}"
+            cf_submit_url = f"https://codeforces.com/contest/{cf_cid}/submit"
             short_name = f"{cf_idx}·{cf_cid}"
 
-            cf_info = cf_cache.get(cf_key)
+            cf_info = by_key.get(cf_key)
             if cf_info:
                 title = str(cf_info.get("name") or "")
                 rating = cf_info.get("rating")
                 tags = list(cf_info.get("tags") or [])
             elif raw_title:
-                title = raw_title.replace("_", " ").strip()
-                title = re.sub(r"\s+", " ", title)
+                title = re.sub(r"\s+", " ", raw_title.replace("_", " ").strip())
             else:
                 title = f"Codeforces {cf_cid}{cf_idx}"
 
@@ -307,44 +414,66 @@ class PracticeRegistry:
                 "name": title,
                 "platform": platform,
                 "external_url": external_url,
+                "cf_contest_id": cf_contest_id,
+                "cf_index": cf_index,
+                "cf_submit_url": cf_submit_url,
                 "rating": rating,
                 "tags": tags,
             }
 
+        # Extract numeric prefix / letter prefix / plain title
         num_match = NUM_PREFIX_RE.match(stem)
+        let_match = None if num_match else LETTER_PREFIX_RE.match(stem)
         if num_match:
             short_name = num_match.group(1)
-            raw_title = num_match.group(2).replace("_", " ").strip()
-            title = re.sub(r"\s+", " ", raw_title)
-            return {
-                "short_name": short_name,
-                "name": title,
-                "platform": platform,
-                "external_url": external_url,
-                "rating": rating,
-                "tags": tags,
-            }
-
-        let_match = LETTER_PREFIX_RE.match(stem)
-        if let_match:
+            clean_title = re.sub(r"\s+", " ", num_match.group(2).replace("_", " ").strip())
+        elif let_match:
             short_name = let_match.group(1).upper()
-            raw_title = let_match.group(2).replace("_", " ").strip()
-            title = re.sub(r"\s+", " ", raw_title)
+            clean_title = re.sub(r"\s+", " ", let_match.group(2).replace("_", " ").strip())
+        else:
+            short_name = stem[:6]
+            clean_title = re.sub(r"\s+", " ", stem.replace("_", " ").replace("-", " ").strip()).title() or stem
+
+        # 2. Match CSES tasks by title
+        if is_cses_folder:
+            cses_hit = self._lookup_cses_task(clean_title, cses_cache)
+            if cses_hit:
+                clean_title = cses_hit["name"]
+                external_url = cses_hit["url"]
+                cf_submit_url = cses_hit["url"].replace("/task/", "/submit/") if "/task/" in cses_hit["url"] else None
             return {
                 "short_name": short_name,
-                "name": title,
-                "platform": platform,
+                "name": clean_title,
+                "platform": "cses",
                 "external_url": external_url,
-                "rating": rating,
-                "tags": tags,
+                "cf_contest_id": None,
+                "cf_index": None,
+                "cf_submit_url": cf_submit_url,
+                "rating": None,
+                "tags": [],
             }
 
-        cleaned = re.sub(r"\s+", " ", stem.replace("_", " ").replace("-", " ").strip()).title()
+        # 3. Match non-CSES titled problems (Binary-Search/1_Eating Queries, Bit Manipulation/..., Graphs Problem/...) against CF API!
+        cf_title_hit = self._lookup_cf_by_title(clean_title, cf_cache)
+        if cf_title_hit:
+            platform = "codeforces"
+            cf_contest_id = str(cf_title_hit.get("contest_id") or "")
+            cf_index = str(cf_title_hit.get("index") or "")
+            clean_title = str(cf_title_hit.get("name") or clean_title)
+            rating = cf_title_hit.get("rating")
+            tags = list(cf_title_hit.get("tags") or [])
+            if cf_contest_id and cf_index:
+                external_url = f"https://codeforces.com/problemset/problem/{cf_contest_id}/{cf_index}"
+                cf_submit_url = f"https://codeforces.com/contest/{cf_contest_id}/submit"
+
         return {
-            "short_name": stem[:6],
-            "name": cleaned or stem,
+            "short_name": short_name,
+            "name": clean_title,
             "platform": platform,
             "external_url": external_url,
+            "cf_contest_id": cf_contest_id,
+            "cf_index": cf_index,
+            "cf_submit_url": cf_submit_url,
             "rating": rating,
             "tags": tags,
         }
@@ -354,11 +483,7 @@ class PracticeRegistry:
         cache_prob_dir: Path,
         prob_data: Optional[dict[str, Any]],
     ) -> int:
-        """
-        Writes .cph/*.prob sample tests to practice_cache/<sheet>/<problem>/data/sample/
-        without writing anything inside the original E:\\CP Practice directory.
-        Returns total sample count available in cache_prob_dir/data/sample/.
-        """
+        """Writes .cph/*.prob sample tests strictly inside practice_cache/."""
         sample_dir = cache_prob_dir / "data" / "sample"
         if prob_data and prob_data.get("tests"):
             sample_dir.mkdir(parents=True, exist_ok=True)
@@ -379,10 +504,11 @@ class PracticeRegistry:
         return 0
 
     def rescan_all(self) -> list[ContestMeta]:
-        """Scans all linked local CP practice folders and builds ContestMeta sheets in memory + cache."""
+        """Scans all linked local CP practice folders and builds ContestMeta sheets cleanly."""
         self._sheets_by_id = {}
         self._folder_stats = {}
         cf_cache = self._load_cf_cache()
+        cses_cache = self._load_cses_cache()
         templates_dir = self.base_dir / "templates"
 
         for raw_root in self.get_linked_paths():
@@ -417,7 +543,6 @@ class PracticeRegistry:
                 sheet_id = PRACTICE_PREFIX + root_slug + "--" + "--".join(_slugify(p) for p in rel_parts)
                 sheet_title = " / ".join(rel_parts)
 
-                # Group source files by normalized stem (so 2_Labyrinth.cpp + 2_Labyrinth.py form one Problem)
                 grouped: dict[str, dict[str, Any]] = {}
                 for f in sorted(sheet_dir.iterdir(), key=lambda x: natural_sort_key(x.name)):
                     if not f.is_file() or is_ignored_path(f):
@@ -431,7 +556,7 @@ class PracticeRegistry:
 
                 problems: list[ProblemMeta] = []
                 used_prob_ids: set[str] = set()
-                for key, info in sorted(grouped.items(), key=lambda kv: natural_sort_key(kv[1]["stem"])):
+                for _, info in sorted(grouped.items(), key=lambda kv: natural_sort_key(kv[1]["stem"])):
                     stem: str = info["stem"]
                     lang_files: list[tuple[str, Path]] = info["files"]
                     base_prob_id = _slugify_problem_id(stem)
@@ -444,7 +569,6 @@ class PracticeRegistry:
 
                     source_file_map: dict[str, str] = {}
                     ref_files: list[str] = []
-                    # Prefer cpp > python > java as default_lang based on existing file(s)
                     lang_priority = {"cpp": 0, "python": 1, "java": 2}
                     lang_files.sort(key=lambda lf: lang_priority.get(lf[0], 9))
                     default_lang = lang_files[0][0]
@@ -455,13 +579,13 @@ class PracticeRegistry:
                         ref_files.append(fpath.name)
 
                     prob_data = self._lookup_prob_data(prob_index, [lf[1] for lf in lang_files], stem)
-                    ident = self._parse_problem_identity(stem, rel_parts, prob_data, cf_cache)
+                    ident = self._parse_problem_identity(stem, rel_parts, prob_data, cf_cache, cses_cache)
 
                     cache_prob_dir = self.cache_dir / sheet_id / prob_id
                     sample_count = self._sync_sample_cache(cache_prob_dir, prob_data)
                     secret_count = len(get_problem_test_cases(cache_prob_dir, suite="secret"))
+                    has_cached_stmt = (cache_prob_dir / "statement.html").exists()
 
-                    fetched_html = (cache_prob_dir / "statement.html").exists()
                     time_limit_sec = float(prob_data["time_limit_sec"]) if prob_data else 2.0
                     memory_limit_mb = int(prob_data["memory_limit_mb"]) if prob_data else 1024
 
@@ -474,7 +598,7 @@ class PracticeRegistry:
                             memory_limit_mb=memory_limit_mb,
                             color="#3b82f6" if ident["platform"] == "codeforces" else "#10b981",
                             has_pdf=False,
-                            has_statement=True,  # Always provides rich overview HTML or cached CF statement
+                            has_statement=True,
                             statement_type="html",
                             sample_count=sample_count,
                             secret_count=secret_count,
@@ -493,6 +617,10 @@ class PracticeRegistry:
                             external_url=ident["external_url"],
                             rating=ident["rating"],
                             tags=ident["tags"],
+                            cf_contest_id=ident.get("cf_contest_id"),
+                            cf_index=ident.get("cf_index"),
+                            cf_submit_url=ident.get("cf_submit_url"),
+                            has_cached_statement=has_cached_stmt,
                         )
                     )
 
@@ -528,14 +656,15 @@ class PracticeRegistry:
     def get_cache_problem_dir(self, contest_id: str, problem_id: str) -> Path:
         return self.cache_dir / contest_id / problem_id
 
-    def enrich_from_cf_api(self, force_refresh: bool = False) -> tuple[bool, int, str]:
+    def enrich_from_cf_api(self, force_refresh: bool = False, rescan: bool = True) -> tuple[bool, int, str]:
         """
         Fetches public problem metadata (title, rating, tags) from Codeforces JSON API
-        and caches it under practice_cache/cf_problemset_cache.json.
+        and builds lookup indices by both contest+index AND normalized problem title.
         """
         existing = self._load_cf_cache()
-        if existing and not force_refresh:
-            return True, len(existing), f"Loaded {len(existing)} Codeforces problems from local cache."
+        existing_by_key = existing.get("by_key") or {}
+        if existing_by_key and (existing.get("by_title")) and not force_refresh:
+            return True, len(existing_by_key), f"Loaded {len(existing_by_key)} Codeforces problems from local cache."
 
         req = urllib.request.Request(
             "https://codeforces.com/api/problemset.problems",
@@ -546,30 +675,207 @@ class PracticeRegistry:
                 raw = resp.read().decode("utf-8", errors="replace")
             payload = json.loads(raw)
             if payload.get("status") != "OK":
-                return False, len(existing), f"Codeforces API returned status: {payload.get('comment', 'error')}"
+                return False, len(existing_by_key), f"Codeforces API returned status: {payload.get('comment', 'error')}"
             problems_list = payload.get("result", {}).get("problems", [])
-            mapping: dict[str, dict[str, Any]] = {}
+            by_key: dict[str, dict[str, Any]] = {}
+            by_title: dict[str, dict[str, Any]] = {}
             for item in problems_list:
                 cid = item.get("contestId")
                 idx = str(item.get("index") or "").upper()
+                pname = str(item.get("name") or "")
                 if cid and idx:
                     key = f"{cid}{idx}"
-                    mapping[key] = {
-                        "name": str(item.get("name") or ""),
+                    entry = {
+                        "key": key,
+                        "contest_id": str(cid),
+                        "index": idx,
+                        "name": pname,
                         "rating": item.get("rating"),
                         "tags": list(item.get("tags") or []),
                     }
-            self._save_cf_cache(mapping)
-            self.rescan_all()
-            return True, len(mapping), f"Synced {len(mapping)} Codeforces problem titles, ratings & tags."
+                    by_key[key] = entry
+                    if pname:
+                        norm_t = _norm_title_key(pname)
+                        alnum_t = re.sub(r"[^a-z0-9]+", "", pname.lower())
+                        by_title.setdefault(norm_t, entry)
+                        by_title.setdefault(alnum_t, entry)
+
+            self._save_cf_cache({"by_key": by_key, "by_title": by_title})
+            if rescan and self._initialized:
+                self.rescan_all()
+            return True, len(by_key), f"Synced {len(by_key)} Codeforces problem titles, ratings & tags."
         except Exception as exc:
-            return False, len(existing), f"Could not reach Codeforces API: {exc}"
+            return False, len(existing_by_key), f"Could not reach Codeforces API: {exc}"
+
+    def enrich_from_cses_list(self, force_refresh: bool = False, rescan: bool = True) -> tuple[bool, int, str]:
+        """Fetches the open CSES problemset index (HTTP 200) so all CSES filenames resolve to task URLs."""
+        existing = self._load_cses_cache()
+        if existing and not force_refresh:
+            return True, len(existing), f"Loaded {len(existing)} CSES tasks from cache."
+
+        req = urllib.request.Request(
+            "https://cses.fi/problemset/",
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                html_text = resp.read().decode("utf-8", errors="replace")
+            matches = re.findall(r'<a\s+href="/problemset/task/(\d+)"[^>]*>([^<]+)</a>', html_text)
+            mapping: dict[str, dict[str, str]] = {}
+            for tid, name in matches:
+                clean_name = html_lib.unescape(name).strip()
+                item = {
+                    "task_id": tid,
+                    "name": clean_name,
+                    "url": f"https://cses.fi/problemset/task/{tid}/",
+                }
+                norm_t = _norm_title_key(clean_name)
+                alnum_t = re.sub(r"[^a-z0-9]+", "", clean_name.lower())
+                mapping[norm_t] = item
+                mapping.setdefault(alnum_t, item)
+                mapping.setdefault(norm_t.rstrip("s"), item)
+            if mapping:
+                self._save_cses_cache(mapping)
+                if rescan and self._initialized:
+                    self.rescan_all()
+            return True, len(matches), f"Synced {len(matches)} CSES Problemset tasks."
+        except Exception as exc:
+            return False, len(existing), f"Could not fetch CSES index: {exc}"
+
+    def fetch_cses_statement(self, contest_id: str, prob: ProblemMeta, rescan_after: bool = True) -> FetchStatementResult:
+        """
+        Scrapes and caches full HTML statement, constraints, KaTeX math, and sample examples
+        from open CSES task pages (HTTP 200).
+        """
+        if not prob.external_url or "/task/" not in prob.external_url:
+            self.enrich_from_cses_list(force_refresh=True, rescan=True)
+            sheet = self.get_sheet(contest_id)
+            prob = next((p for p in sheet.problems if p.problem_id == prob.problem_id), prob) if sheet else prob
+
+        if not prob.external_url or "/task/" not in prob.external_url:
+            return FetchStatementResult(
+                success=False,
+                message=f"Could not match CSES task URL automatically for '{prob.name}'.",
+                problem=prob,
+            )
+
+        try:
+            req = urllib.request.Request(
+                prob.external_url,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw_html = resp.read().decode("utf-8", errors="replace")
+        except Exception as exc:
+            return FetchStatementResult(success=False, message=f"Failed fetching CSES page: {exc}", problem=prob)
+
+        # Extract constraints + markdown statement body
+        constraints_m = re.search(r'(<ul\s+class="task-constraints">[\s\S]*?</ul>)', raw_html, re.IGNORECASE)
+        md_m = re.search(r'(<div\s+class="md">[\s\S]*?)<script|(<div\s+class="md">[\s\S]*?</div>\s*</div>)', raw_html, re.IGNORECASE)
+        # Reliable extraction from <div class="md"> up to right before navigation/end script
+        md_idx = raw_html.find('<div class="md">')
+        if md_idx < 0:
+            return FetchStatementResult(success=False, message="CSES statement block not found in HTML.", problem=prob)
+
+        tail = raw_html[md_idx:]
+        end_idx = tail.find("</div>\n</div>")
+        if end_idx < 0:
+            end_idx = tail.find('<div class="nav')
+        md_block = tail[:end_idx + 6] if end_idx > 0 else tail
+
+        constraints_html = constraints_m.group(1) if constraints_m else ""
+        # Fix relative image links if any
+        md_block = re.sub(r'src="/', 'src="https://cses.fi/', md_block)
+
+        doc_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>{html_lib.escape(prob.name)}</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js"></script>
+</head>
+<body>
+  <main class="statement-container">
+    <header>
+      <div class="title-row"><h1>{html_lib.escape(prob.short_name)} &mdash; {html_lib.escape(prob.name)}</h1></div>
+      {constraints_html}
+    </header>
+    {md_block}
+  </main>
+  <script>
+    document.addEventListener("DOMContentLoaded", function () {{
+      if (window.katex) {{
+        document.querySelectorAll(".math").forEach(function (el) {{
+          try {{
+            window.katex.render(el.textContent, el, {{
+              displayMode: el.classList.contains("math-display"),
+              throwOnError: false
+            }});
+          }} catch (e) {{}}
+        }});
+      }}
+    }});
+  </script>
+</body>
+</html>"""
+
+        cache_prob_dir = self.get_cache_problem_dir(contest_id, prob.problem_id)
+        cache_prob_dir.mkdir(parents=True, exist_ok=True)
+        (cache_prob_dir / "statement.html").write_text(doc_html, encoding="utf-8")
+
+        # Extract Example Input/Output <pre> blocks
+        added = 0
+        sample_pairs = re.findall(
+            r'<p>\s*Input:?\s*</p>\s*<pre[^>]*>([\s\S]*?)</pre>\s*<p>\s*Output:?\s*</p>\s*<pre[^>]*>([\s\S]*?)</pre>',
+            md_block,
+            re.IGNORECASE,
+        )
+        if sample_pairs:
+            sample_dir = cache_prob_dir / "data" / "sample"
+            sample_dir.mkdir(parents=True, exist_ok=True)
+            existing_ins = list(sample_dir.glob("*.in"))
+            if not existing_ins:
+                for idx, (raw_in, raw_out) in enumerate(sample_pairs, start=1):
+                    in_txt = html_lib.unescape(re.sub(r"<[^>]+>", "", raw_in)).strip() + "\n"
+                    out_txt = html_lib.unescape(re.sub(r"<[^>]+>", "", raw_out)).strip() + "\n"
+                    (sample_dir / f"{idx}.in").write_text(in_txt, encoding="utf-8")
+                    (sample_dir / f"{idx}.ans").write_text(out_txt, encoding="utf-8")
+                    added += 1
+
+        if rescan_after:
+            self.rescan_all()
+        sheet = self.get_sheet(contest_id)
+        updated_prob = next((p for p in sheet.problems if p.problem_id == prob.problem_id), prob) if sheet else prob
+        return FetchStatementResult(
+            success=True,
+            enriched_metadata=True,
+            statement_fetched=True,
+            samples_added=added,
+            cf_blocked=False,
+            message=f"Fetched CSES statement for '{prob.name}' ({added} sample(s) added).",
+            problem=updated_prob,
+        )
+
+    def fetch_all_cses_statements(self) -> dict[str, Any]:
+        """Batch-fetches open CSES statements for all indexed CSES problems missing cached HTML."""
+        self.enrich_from_cses_list(force_refresh=False, rescan=True)
+        fetched = 0
+        failed = 0
+        for sheet in self.list_sheets():
+            for p in sheet.problems:
+                if p.platform == "cses" and not p.has_cached_statement:
+                    res = self.fetch_cses_statement(sheet.contest_id, p, rescan_after=False)
+                    if res.statement_fetched:
+                        fetched += 1
+                    else:
+                        failed += 1
+        self.rescan_all()
+        return {"fetched": fetched, "failed": failed}
 
     def fetch_problem_statement(self, contest_id: str, problem_id: str) -> FetchStatementResult:
         """
-        Enriches problem metadata via Codeforces API and politely attempts to fetch
-        Codeforces HTML problem statement & samples into practice_cache/.
-        Never bypasses Cloudflare / anti-bot gates; reports cleanly if HTTP 403 occurs.
+        Dispatches open scraping for CSES, or CF API enrichment + polite check for Codeforces.
         """
         sheet = self.get_sheet(contest_id)
         if not sheet:
@@ -578,9 +884,12 @@ class PracticeRegistry:
         if not prob:
             raise FileNotFoundError(f"Problem '{problem_id}' not found in '{contest_id}'.")
 
+        if prob.platform == "cses":
+            return self.fetch_cses_statement(contest_id, prob, rescan_after=True)
+
         enriched = False
-        if prob.platform == "codeforces":
-            ok, _, _ = self.enrich_from_cf_api(force_refresh=False)
+        if prob.platform == "codeforces" or CF_FILENAME_RE.match(prob.problem_id):
+            ok, _, _ = self.enrich_from_cf_api(force_refresh=False, rescan=True)
             if ok:
                 enriched = True
                 sheet = self.get_sheet(contest_id) or sheet
@@ -593,16 +902,16 @@ class PracticeRegistry:
                 statement_fetched=False,
                 samples_added=0,
                 cf_blocked=False,
-                message="Local practice metadata ready. Open external URL or add sample tests below.",
+                message="Local practice metadata ready. Open external URL or paste statement.",
                 problem=prob,
             )
 
-        # Polite GET against Codeforces problem page (respects any anti-bot gate strictly)
+        # Polite GET against Codeforces page (stops cleanly on HTTP 403/Turnstile; zero bypass!)
         try:
             req = urllib.request.Request(
                 prob.external_url,
                 headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0",
                     "Accept": "text/html,application/xhtml+xml",
                 },
             )
@@ -617,8 +926,8 @@ class PracticeRegistry:
                     samples_added=0,
                     cf_blocked=True,
                     message=(
-                        f"Metadata updated via Codeforces API. Codeforces returned HTTP {exc.code} (anti-bot protection) "
-                        "for automated HTML scraping — use 'Open on Codeforces' to read in browser, or CPH/Add Sample."
+                        f"Title, rating & tags synced via Codeforces API. Codeforces returned HTTP {exc.code} (Cloudflare) "
+                        "for automated HTML scraping — use the 1-Click Browser Bookmarklet or 'Paste Statement' after opening on Codeforces."
                     ),
                     problem=prob,
                 )
@@ -638,11 +947,10 @@ class PracticeRegistry:
                 statement_fetched=False,
                 samples_added=0,
                 cf_blocked=False,
-                message=f"Network error fetching statement: {exc}",
+                message=f"Network error: {exc}",
                 problem=prob,
             )
 
-        # Extract <div class="problem-statement"> if present without anti-bot gate
         stmt_match = re.search(
             r'(<div\s+class=["\']problem-statement["\'][\s\S]*?)<script\b',
             html_body,
@@ -656,44 +964,315 @@ class PracticeRegistry:
                 samples_added=0,
                 cf_blocked=True,
                 message=(
-                    "Metadata enriched via Codeforces API. HTML page did not expose problem-statement block "
-                    "(anti-bot challenge) — open directly on Codeforces in browser."
+                    "Title, rating & tags synced via Codeforces API. Codeforces gated HTML access "
+                    "— click 'Open on Codeforces' and send via Bookmarklet or Paste Statement."
                 ),
                 problem=prob,
             )
 
-        cache_prob_dir = self.get_cache_problem_dir(contest_id, problem_id)
-        cache_prob_dir.mkdir(parents=True, exist_ok=True)
-        (cache_prob_dir / "statement.html").write_text(stmt_match.group(1), encoding="utf-8")
+        res = self.save_imported_statement(
+            contest_id,
+            problem_id,
+            ImportStatementRequest(
+                contest_id=contest_id,
+                problem_id=problem_id,
+                url=prob.external_url,
+                title=prob.name,
+                statement_html=stmt_match.group(1),
+            ),
+        )
+        return res
 
-        # Extract sample <pre> inputs & outputs if present
-        inputs = re.findall(r'<div\s+class=["\']input["\'][^>]*>[\s\S]*?<pre[^>]*>([\s\S]*?)</pre>', stmt_match.group(1), re.IGNORECASE)
-        outputs = re.findall(r'<div\s+class=["\']output["\'][^>]*>[\s\S]*?<pre[^>]*>([\s\S]*?)</pre>', stmt_match.group(1), re.IGNORECASE)
-        added = 0
-        if inputs and outputs and len(inputs) == len(outputs):
-            sample_dir = cache_prob_dir / "data" / "sample"
-            sample_dir.mkdir(parents=True, exist_ok=True)
-            for idx, (raw_in, raw_out) in enumerate(zip(inputs, outputs), start=1):
-                clean_in = html_lib.unescape(re.sub(r"<br\s*/?>", "\n", raw_in))
-                clean_in = re.sub(r"<[^>]+>", "\n", clean_in).strip() + "\n"
-                clean_out = html_lib.unescape(re.sub(r"<br\s*/?>", "\n", raw_out))
-                clean_out = re.sub(r"<[^>]+>", "\n", clean_out).strip() + "\n"
-                (sample_dir / f"{idx}.in").write_text(clean_in, encoding="utf-8")
-                (sample_dir / f"{idx}.ans").write_text(clean_out, encoding="utf-8")
-                added += 1
-            self.rescan_all()
+    def _raw_text_to_html_and_samples(
+        self,
+        title: str,
+        raw_text: str,
+    ) -> tuple[str, list[dict[str, str]]]:
+        """
+        Converts pasted Codeforces/AtCoder/CSES plain text (e.g. Ctrl+A -> Ctrl+C from browser)
+        into clean semantic HTML AND extracts InputCopy/OutputCopy sample pairs automatically.
+        """
+        lines = [ln.rstrip() for ln in (raw_text or "").splitlines()]
+        samples: list[dict[str, str]] = []
 
-        updated_sheet = self.get_sheet(contest_id)
-        updated_prob = next((p for p in updated_sheet.problems if p.problem_id == problem_id), prob) if updated_sheet else prob
+        # Extract sample Input(Copy) / Output(Copy) blocks
+        text_norm = "\n".join(lines)
+        pair_pattern = re.compile(
+            r"(?:^|\n)\s*Input(?:Copy)?\s*\n([\s\S]*?)\n\s*Output(?:Copy)?\s*\n([\s\S]*?)(?=\n\s*(?:Input(?:Copy)?|Note|Examples?)\s*(?:\n|$)|\Z)",
+            re.IGNORECASE,
+        )
+        for m in pair_pattern.finditer(text_norm):
+            in_blk = m.group(1).strip()
+            out_blk = m.group(2).strip()
+            if in_blk:
+                samples.append({"input": in_blk + "\n", "output": (out_blk + "\n") if out_blk else ""})
+
+        # Trim noisy Codeforces navigation header before actual statement if pasted whole page
+        start_idx = 0
+        for idx, ln in enumerate(lines):
+            if "memory limit per test" in ln.lower() or "standard input" in ln.lower():
+                start_idx = max(0, idx - 2)
+                break
+
+        section_heads = {"input", "output", "example", "examples", "note", "notes", "constraints"}
+        html_parts = [f"<h1>{html_lib.escape(title)}</h1>"]
+        for ln in lines[start_idx:]:
+            stripped = ln.strip()
+            if not stripped:
+                continue
+            low = stripped.lower()
+            if low in section_heads:
+                html_parts.append(f"<h2>{html_lib.escape(stripped)}</h2>")
+            elif low in ("inputcopy", "outputcopy"):
+                lbl = "Input" if low.startswith("input") else "Output"
+                html_parts.append(f"<h3>{lbl}</h3>")
+            elif stripped.startswith("time limit per test") or stripped.startswith("memory limit per test"):
+                html_parts.append(f"<p><em>{html_lib.escape(stripped)}</em></p>")
+            else:
+                html_parts.append(f"<p>{html_lib.escape(stripped)}</p>")
+
+        doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>{html_lib.escape(title)}</title></head>
+<body>
+  <main class="statement-container">
+    {''.join(html_parts)}
+  </main>
+</body>
+</html>"""
+        return doc, samples
+
+    def _find_problems_by_url(self, url: str) -> list[tuple[str, ProblemMeta]]:
+        """Matches an imported URL (e.g. codeforces.com/contest/1834/problem/A) across linked practice sheets."""
+        u = (url or "").strip()
+        cf_cid: Optional[str] = None
+        cf_idx: Optional[str] = None
+
+        m1 = re.search(r"codeforces\.com/(?:contest|problemset/problem)/(\d+)/([A-Za-z0-9]+)", u, re.IGNORECASE)
+        if m1:
+            cf_cid, cf_idx = m1.group(1), m1.group(2).upper()
+        else:
+            m2 = re.search(r"codeforces\.com/problemset/problem/(\d+)/([A-Za-z0-9]+)", u, re.IGNORECASE)
+            if m2:
+                cf_cid, cf_idx = m2.group(1), m2.group(2).upper()
+
+        hits: list[tuple[str, ProblemMeta]] = []
+        for sheet in self.list_sheets():
+            for p in sheet.problems:
+                if cf_cid and cf_idx and p.cf_contest_id == cf_cid and (p.cf_index or "").upper() == cf_idx:
+                    hits.append((sheet.contest_id, p))
+                elif u and p.external_url and u.rstrip("/").lower() == p.external_url.rstrip("/").lower():
+                    hits.append((sheet.contest_id, p))
+        return hits
+
+    def save_imported_statement(
+        self,
+        contest_id: Optional[str],
+        problem_id: Optional[str],
+        payload: ImportStatementRequest,
+    ) -> FetchStatementResult:
+        """
+        Persists browser-imported HTML or pasted text statement + extracted sample test cases
+        permanently inside practice_cache/. Supports auto-matching by URL when contest_id/problem_id omitted.
+        """
+        self.ensure_scanned()
+        targets: list[tuple[str, ProblemMeta]] = []
+        if contest_id and problem_id:
+            sheet = self.get_sheet(contest_id)
+            if sheet:
+                p = next((x for x in sheet.problems if x.problem_id == problem_id), None)
+                if p:
+                    targets.append((contest_id, p))
+        if not targets and payload.url:
+            targets = self._find_problems_by_url(payload.url)
+
+        if not targets:
+            raise FileNotFoundError("Could not match any linked practice problem for this import.")
+
+        first_cid, first_prob = targets[0]
+        raw_html = (payload.statement_html or "").strip()
+        raw_text = (payload.raw_text or "").strip()
+        extracted_samples: list[dict[str, str]] = [
+            {"input": s.input, "output": s.output} for s in (payload.samples or []) if (s.input or "").strip()
+        ]
+
+        if raw_html:
+            # Normalize CF statement HTML cleanly with MathJax / KaTeX support
+            cleaned_html = re.sub(r'src="/', 'src="https://codeforces.com/', raw_html)
+            if not extracted_samples:
+                inputs = re.findall(r'<div\s+class=["\']input["\'][^>]*>[\s\S]*?<pre[^>]*>([\s\S]*?)</pre>', cleaned_html, re.IGNORECASE)
+                outputs = re.findall(r'<div\s+class=["\']output["\'][^>]*>[\s\S]*?<pre[^>]*>([\s\S]*?)</pre>', cleaned_html, re.IGNORECASE)
+                if inputs and outputs and len(inputs) == len(outputs):
+                    for raw_in, raw_out in zip(inputs, outputs):
+                        ci = re.sub(r'<div[^>]*class=["\']test-example-line[^"\']*["\'][^>]*>', '', raw_in)
+                        ci = ci.replace("</div>", "\n").replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n")
+                        ci = html_lib.unescape(re.sub(r"<[^>]+>", "", ci)).strip() + "\n"
+                        co = re.sub(r'<div[^>]*class=["\']test-example-line[^"\']*["\'][^>]*>', '', raw_out)
+                        co = co.replace("</div>", "\n").replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n")
+                        co = html_lib.unescape(re.sub(r"<[^>]+>", "", co)).strip() + "\n"
+                        extracted_samples.append({"input": ci, "output": co})
+
+            doc_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>{html_lib.escape(payload.title or first_prob.name)}</title>
+  <script>
+    window.MathJax = {{ tex: {{ inlineMath: [['$$$','$$$'], ['$', '$']], displayMath: [['$$$$$$','$$$$$$']] }} }};
+  </script>
+  <script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <main class="statement-container">{cleaned_html}</main>
+</body>
+</html>"""
+        elif raw_text:
+            doc_html, text_samples = self._raw_text_to_html_and_samples(payload.title or first_prob.name, raw_text)
+            if not extracted_samples:
+                extracted_samples = text_samples
+        else:
+            raise ValueError("Please provide statement HTML, copied question text, or sample tests.")
+
+        total_added = 0
+        for cid, prob in targets:
+            cache_prob_dir = self.get_cache_problem_dir(cid, prob.problem_id)
+            cache_prob_dir.mkdir(parents=True, exist_ok=True)
+            (cache_prob_dir / "statement.html").write_text(doc_html, encoding="utf-8")
+
+            if extracted_samples:
+                sample_dir = cache_prob_dir / "data" / "sample"
+                sample_dir.mkdir(parents=True, exist_ok=True)
+                for idx, smp in enumerate(extracted_samples, start=1):
+                    in_txt = (smp["input"] or "").rstrip("\n") + "\n"
+                    out_txt = (smp["output"] or "").rstrip("\n") + "\n"
+                    (sample_dir / f"{idx}.in").write_text(in_txt, encoding="utf-8")
+                    (sample_dir / f"{idx}.ans").write_text(out_txt, encoding="utf-8")
+                    if cid == first_cid:
+                        total_added += 1
+
+        self.rescan_all()
+        updated_sheet = self.get_sheet(first_cid)
+        updated_prob = next((p for p in updated_sheet.problems if p.problem_id == first_prob.problem_id), first_prob) if updated_sheet else first_prob
+
         return FetchStatementResult(
             success=True,
-            enriched_metadata=enriched,
+            enriched_metadata=True,
             statement_fetched=True,
-            samples_added=added,
+            samples_added=total_added,
             cf_blocked=False,
-            message="Fetched and cached Codeforces problem statement cleanly.",
+            message=f"Saved question statement for {len(targets)} matching problem(s) with {total_added} sample test(s).",
             problem=updated_prob,
         )
+
+    def sync_cf_user_verdicts(self, handle: str) -> CfVerdictSyncResponse:
+        """
+        Queries official Codeforces user.status REST API (HTTP 200) to find all problems
+        the user has solved (verdict == 'OK') and maps them onto linked Codeforces sheets.
+        """
+        clean_handle = (handle or "").strip()
+        if not clean_handle:
+            return CfVerdictSyncResponse(success=False, handle="", message="Please enter your Codeforces handle.")
+
+        # Persist handle cleanly
+        self.save_settings(PracticeSettings(cf_handle=clean_handle))
+        self.ensure_scanned()
+
+        api_url = f"https://codeforces.com/api/user.status?handle={urllib.request.quote(clean_handle)}&from=1&count=2500"
+        try:
+            req = urllib.request.Request(api_url, headers={"User-Agent": "LocalCPJudge/1.0"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            return CfVerdictSyncResponse(
+                success=False,
+                handle=clean_handle,
+                message=f"Codeforces API returned HTTP {exc.code} for handle '{clean_handle}'.",
+            )
+        except Exception as exc:
+            return CfVerdictSyncResponse(
+                success=False,
+                handle=clean_handle,
+                message=f"Network error contacting Codeforces API: {exc}",
+            )
+
+        if payload.get("status") != "OK":
+            return CfVerdictSyncResponse(
+                success=False,
+                handle=clean_handle,
+                message=payload.get("comment") or "Codeforces handle lookup failed.",
+            )
+
+        solved_by_cf_key: dict[str, dict[str, Any]] = {}
+        for sub in payload.get("result", []):
+            if sub.get("verdict") != "OK":
+                continue
+            pr = sub.get("problem") or {}
+            cid = pr.get("contestId")
+            idx = str(pr.get("index") or "").upper()
+            if cid and idx:
+                key = f"{cid}{idx}"
+                if key not in solved_by_cf_key:
+                    solved_by_cf_key[key] = {
+                        "submission_id": int(sub.get("id") or 0),
+                        "contest_id": str(cid),
+                        "lang": str(sub.get("programmingLanguage") or ""),
+                        "time_ms": int(sub.get("timeConsumedMillis") or 0),
+                        "memory_kb": int(sub.get("memoryConsumedBytes", 0) // 1024),
+                    }
+
+        matched: list[CfSolvedProblemItem] = []
+        for sheet in self.list_sheets():
+            for p in sheet.problems:
+                if p.cf_contest_id and p.cf_index:
+                    k = f"{p.cf_contest_id}{p.cf_index.upper()}"
+                    hit = solved_by_cf_key.get(k)
+                    if hit:
+                        sub_id = hit["submission_id"]
+                        sub_url = f"https://codeforces.com/contest/{hit['contest_id']}/submission/{sub_id}"
+                        matched.append(
+                            CfSolvedProblemItem(
+                                contest_id=sheet.contest_id,
+                                problem_id=p.problem_id,
+                                cf_key=k,
+                                submission_id=sub_id,
+                                submission_url=sub_url,
+                                lang=hit["lang"],
+                                time_consumed_ms=hit["time_ms"],
+                                memory_consumed_kb=hit["memory_kb"],
+                            )
+                        )
+
+        return CfVerdictSyncResponse(
+            success=True,
+            handle=clean_handle,
+            total_cf_solved_keys=len(solved_by_cf_key),
+            matched_problems=matched,
+            message=f"Found {len(matched)} accepted Codeforces submissions for '{clean_handle}' across your practice sheets!",
+        )
+
+    def render_practice_action_banner(self, contest: ContestMeta, prob: ProblemMeta) -> str:
+        """Compact action bar injected above cached HTML statements for practice problems."""
+        ext_link = ""
+        if prob.external_url:
+            lbl = "Codeforces" if prob.platform == "codeforces" else ("CSES" if prob.platform == "cses" else "External")
+            ext_link = (
+                f'<a class="p-bar-btn" href="{html_lib.escape(prob.external_url)}" '
+                f'target="_blank" rel="noopener">Open {lbl} &#8599;</a>'
+            )
+        rating_pill = f'<span class="p-bar-pill p-bar-rate">{prob.rating}</span>' if prob.rating else ""
+        return f"""
+        <div class="practice-top-action-bar" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 14px;background:#12151c;border:1px solid #27272a;border-radius:8px;margin-bottom:16px;font-size:12.5px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span style="color:#34d399;font-weight:600;">{html_lib.escape(contest.title)}</span>
+            {rating_pill}
+            <span style="color:#a1a1aa;">Copy-on-edit &bull; Original untouched</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            {ext_link}
+            <button type="button" onclick="window.parent.postMessage({{type:'open_practice_importer',contestId:'{html_lib.escape(contest.contest_id)}',problemId:'{html_lib.escape(prob.problem_id)}'}},'*')" style="background:#27272a;color:#e4e4e7;border:1px solid #3f3f46;border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer;">Re-Import / Paste</button>
+          </div>
+        </div>
+        """
 
     def render_practice_overview_html(
         self,
@@ -702,8 +1281,8 @@ class PracticeRegistry:
         sample_tests: list[TestCaseInfo],
     ) -> str:
         """
-        Generates a crisp Obsidian Dark HTML problem overview page for practice problems
-        when no standalone HTML/PDF statement is cached locally.
+        Generates an interactive Obsidian Dark HTML overview card when no cached statement exists yet,
+        with direct Codeforces/CSES links, Fetch button, and Paste/Bookmarklet importer trigger.
         """
         title_esc = html_lib.escape(prob.name)
         sheet_esc = html_lib.escape(contest.title)
@@ -714,10 +1293,7 @@ class PracticeRegistry:
             "local": "Local Practice",
         }.get(prob.platform, "Practice")
 
-        rating_html = ""
-        if prob.rating:
-            rating_html = f'<span class="p-badge p-rating">Rating: {prob.rating}</span>'
-
+        rating_html = f'<span class="p-badge p-rating">Rating: {prob.rating}</span>' if prob.rating else ""
         tags_html = ""
         if prob.tags:
             tags_pills = "".join(f'<span class="p-tag">{html_lib.escape(t)}</span>' for t in prob.tags)
@@ -736,10 +1312,31 @@ class PracticeRegistry:
             )
 
         fetch_btn_html = ""
-        if prob.platform == "codeforces":
+        if prob.platform == "cses":
             fetch_btn_html = (
-                f'<button type="button" id="btn-inline-fetch-cf" class="p-action-btn p-action-secondary" '
-                f'onclick="syncCfStatement()">Sync CF Metadata &amp; Statement</button>'
+                '<button type="button" id="btn-inline-fetch-cf" class="p-action-btn p-action-secondary" '
+                'onclick="syncExternalStatement()">Fetch CSES Statement</button>'
+            )
+        elif prob.platform == "codeforces":
+            fetch_btn_html = (
+                '<button type="button" id="btn-inline-fetch-cf" class="p-action-btn p-action-secondary" '
+                'onclick="syncExternalStatement()">Sync CF Info</button>'
+            )
+
+        import_btn_html = (
+            f'<button type="button" class="p-action-btn p-action-secondary" '
+            f'onclick="window.parent.postMessage({{type:\'open_practice_importer\',contestId:\'{html_lib.escape(contest.contest_id)}\',problemId:\'{html_lib.escape(prob.problem_id)}\'}},\'*\')">'
+            f'Import / Paste Statement &amp; Bookmarklet</button>'
+        )
+
+        notice_html = ""
+        if prob.platform == "codeforces":
+            notice_html = (
+                '<div class="p-notice-box">'
+                '<strong>Why isn\'t the Codeforces statement auto-scraped?</strong> '
+                'Codeforces gates HTML pages behind Cloudflare (HTTP 403) for local scrapers. '
+                'Click <em>Open on Codeforces</em> in your browser and hit the <strong>1-Click Bookmarklet</strong> (or <strong>Import / Paste Statement</strong>) once to save the full statement &amp; samples permanently offline.'
+                '</div>'
             )
 
         samples_html = ""
@@ -761,7 +1358,7 @@ class PracticeRegistry:
                 blocks.append(
                     f"""
                     <div class="p-sample-card">
-                      <div class="p-sample-title">Sample Case #{idx} <span class="p-sample-src">(from CPH / Cache)</span></div>
+                      <div class="p-sample-title">Sample Case #{idx} <span class="p-sample-src">(from .cph / Cache)</span></div>
                       <div class="p-sample-grid">
                         <div>
                           <div class="p-io-label">Input</div>
@@ -780,7 +1377,7 @@ class PracticeRegistry:
             samples_html = """
             <div class="p-empty-samples">
               <strong>No .cph sample tests indexed for this file yet.</strong>
-              <p>You can open the problem on Codeforces / CSES above, or add custom test cases in the bottom Console &rarr; <em>Custom Input / Save to My Tests</em>.</p>
+              <p>Import via the Bookmarklet / Paste Statement button above, or add custom test cases in the bottom Console &rarr; <em>Custom Input / Save to My Tests</em>.</p>
             </div>
             """
 
@@ -793,165 +1390,59 @@ class PracticeRegistry:
     body {{
       margin: 0;
       padding: 20px 24px 36px;
-      background: #0b0d12;
+      background: #09090B;
       color: #e4e4e7;
       font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
       font-size: 15px;
       line-height: 1.6;
     }}
-    .p-header {{
-      border-bottom: 1px solid #27272a;
-      padding-bottom: 16px;
-      margin-bottom: 18px;
-    }}
-    .p-meta-row {{
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      align-items: center;
-      margin-bottom: 10px;
-    }}
+    .p-header {{ border-bottom: 1px solid #27272a; padding-bottom: 16px; margin-bottom: 16px; }}
+    .p-meta-row {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }}
     .p-badge {{
-      display: inline-flex;
-      align-items: center;
-      padding: 3px 9px;
-      border-radius: 999px;
-      font-size: 12px;
-      font-weight: 600;
-      background: #18181b;
-      border: 1px solid #27272a;
-      color: #a1a1aa;
+      display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px;
+      font-size: 12px; font-weight: 600; background: #18181b; border: 1px solid #27272a; color: #a1a1aa;
     }}
     .p-platform {{ color: #60a5fa; border-color: rgba(59, 130, 246, 0.35); background: rgba(59, 130, 246, 0.12); }}
     .p-rating {{ color: #fbbf24; border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.12); }}
     .p-readonly {{ color: #34d399; border-color: rgba(16, 185, 129, 0.35); background: rgba(16, 185, 129, 0.10); }}
-    h1 {{
-      margin: 0 0 8px 0;
-      font-size: 22px;
-      font-weight: 700;
-      color: #fafafa;
-    }}
-    .p-limits {{
-      font-size: 13px;
-      color: #a1a1aa;
-      margin-bottom: 12px;
-    }}
-    .p-actions {{
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-      margin-top: 12px;
-    }}
+    h1 {{ margin: 0 0 8px 0; font-size: 22px; font-weight: 700; color: #fafafa; }}
+    .p-limits {{ font-size: 13px; color: #a1a1aa; margin-bottom: 10px; }}
+    .p-actions {{ display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }}
     .p-action-btn {{
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 7px 14px;
-      border-radius: 7px;
-      font-size: 13px;
-      font-weight: 600;
-      text-decoration: none;
-      cursor: pointer;
-      border: 1px solid transparent;
+      display: inline-flex; align-items: center; gap: 6px; padding: 7px 13px; border-radius: 7px;
+      font-size: 13px; font-weight: 600; text-decoration: none; cursor: pointer; border: 1px solid transparent;
     }}
-    .p-action-primary {{
-      background: #2563eb;
-      color: #ffffff;
-    }}
+    .p-action-primary {{ background: #2563eb; color: #ffffff; }}
     .p-action-primary:hover {{ background: #1d4ed8; }}
-    .p-action-secondary {{
-      background: #18181b;
-      border-color: #3f3f46;
-      color: #e4e4e7;
-    }}
+    .p-action-secondary {{ background: #18181b; border-color: #3f3f46; color: #e4e4e7; }}
     .p-action-secondary:hover {{ background: #27272a; }}
-    .p-status-note {{
-      margin-top: 10px;
-      font-size: 12.5px;
-      color: #93c5fd;
-      display: none;
-    }}
-    .p-tags-row {{
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      margin-top: 10px;
-    }}
-    .p-tag {{
-      font-size: 11.5px;
-      padding: 2px 8px;
-      border-radius: 5px;
-      background: #18181b;
-      border: 1px solid #27272a;
-      color: #d4d4d8;
+    .p-status-note {{ margin-top: 10px; font-size: 12.5px; color: #93c5fd; display: none; }}
+    .p-tags-row {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }}
+    .p-tag {{ font-size: 11.5px; padding: 2px 8px; border-radius: 5px; background: #18181b; border: 1px solid #27272a; color: #d4d4d8; }}
+    .p-notice-box {{
+      background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.25);
+      border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; font-size: 13px; color: #cbd5e1;
     }}
     .p-info-box {{
-      background: #12151c;
-      border: 1px solid #27272a;
-      border-radius: 8px;
-      padding: 12px 14px;
-      margin-bottom: 18px;
-      font-size: 13px;
-      color: #a1a1aa;
+      background: #12151c; border: 1px solid #27272a; border-radius: 8px;
+      padding: 12px 14px; margin-bottom: 16px; font-size: 13px; color: #a1a1aa;
     }}
     .p-info-box ul {{ margin: 6px 0 0 18px; padding: 0; }}
     .p-info-box code {{
-      color: #e4e4e7;
-      background: #1e222b;
-      padding: 1px 5px;
-      border-radius: 4px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 12px;
+      color: #e4e4e7; background: #1e222b; padding: 1px 5px; border-radius: 4px;
+      font-family: 'JetBrains Mono', monospace; font-size: 12px;
     }}
-    .p-sample-card {{
-      background: #12151c;
-      border: 1px solid #27272a;
-      border-radius: 8px;
-      padding: 12px 14px;
-      margin-bottom: 14px;
-    }}
-    .p-sample-title {{
-      font-weight: 600;
-      font-size: 13.5px;
-      color: #f4f4f5;
-      margin-bottom: 10px;
-    }}
-    .p-sample-src {{
-      font-weight: 400;
-      color: #71717a;
-      font-size: 12px;
-    }}
-    .p-sample-grid {{
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 12px;
-    }}
-    .p-io-label {{
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      color: #a1a1aa;
-      margin-bottom: 4px;
-    }}
+    .p-sample-card {{ background: #12151c; border: 1px solid #27272a; border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }}
+    .p-sample-title {{ font-weight: 600; font-size: 13.5px; color: #f4f4f5; margin-bottom: 10px; }}
+    .p-sample-src {{ font-weight: 400; color: #71717a; font-size: 12px; }}
+    .p-sample-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }}
+    .p-io-label {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: #a1a1aa; margin-bottom: 4px; }}
     .p-io-pre {{
-      margin: 0;
-      padding: 10px;
-      background: #090b0f;
-      border: 1px solid #27272a;
-      border-radius: 6px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 13px;
-      color: #e4e4e7;
-      white-space: pre-wrap;
-      word-break: break-word;
+      margin: 0; padding: 10px; background: #09090B; border: 1px solid #27272a; border-radius: 6px;
+      font-family: 'JetBrains Mono', monospace; font-size: 13px; color: #e4e4e7; white-space: pre-wrap; word-break: break-word;
     }}
     .p-empty-samples {{
-      background: #12151c;
-      border: 1px dashed #3f3f46;
-      border-radius: 8px;
-      padding: 16px;
-      color: #a1a1aa;
-      font-size: 13.5px;
+      background: #12151c; border: 1px dashed #3f3f46; border-radius: 8px; padding: 16px; color: #a1a1aa; font-size: 13.5px;
     }}
   </style>
 </head>
@@ -969,43 +1460,44 @@ class PracticeRegistry:
     <div class="p-actions">
       {ext_btn_html}
       {fetch_btn_html}
+      {import_btn_html}
     </div>
     <div id="cf-sync-status" class="p-status-note"></div>
   </div>
+
+  {notice_html}
 
   <div class="p-info-box">
     <div><strong>Source Folder (Read-Only):</strong> <code>{root_esc}</code></div>
     <div><strong>Indexed Solution Files:</strong></div>
     <ul>{src_list_html}</ul>
-    <div style="margin-top:6px;">Edits in the IDE save to your isolated session workspace without ever modifying your original folder.</div>
   </div>
 
   {samples_html}
 
   <script>
-    async function syncCfStatement() {{
+    async function syncExternalStatement() {{
       const btn = document.getElementById("btn-inline-fetch-cf");
       const status = document.getElementById("cf-sync-status");
       if (!btn || !status) return;
       btn.disabled = true;
       btn.textContent = "Syncing...";
       status.style.display = "block";
-      status.textContent = "Contacting Codeforces...";
+      status.textContent = "Fetching from external judge...";
       try {{
         const res = await fetch("/api/problems/{html_lib.escape(contest.contest_id)}/{html_lib.escape(prob.problem_id)}/fetch-statement", {{
           method: "POST"
         }});
         const data = await res.json();
-        status.textContent = data.message || "Sync complete.";
+        status.textContent = data.message || "Done.";
         if (data.enriched_metadata || data.statement_fetched) {{
           try {{ window.parent.postMessage({{ type: "practice_problem_updated", contestId: "{html_lib.escape(contest.contest_id)}", problemId: "{html_lib.escape(prob.problem_id)}" }}, "*"); }} catch (e) {{}}
           setTimeout(() => location.reload(), 650);
         }}
       }} catch (err) {{
-        status.textContent = "Failed to sync: " + err.message;
+        status.textContent = "Failed: " + err.message;
       }} finally {{
         btn.disabled = false;
-        btn.textContent = "Sync CF Metadata & Statement";
       }}
     }}
   </script>

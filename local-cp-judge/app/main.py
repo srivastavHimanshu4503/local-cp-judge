@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.models import (
     AppConfig,
+    CfVerdictSyncResponse,
     ChecklistPayload,
     CodeResponse,
     CodeUpdateRequest,
@@ -32,12 +33,14 @@ from app.models import (
     CustomTestCaseCreate,
     CustomTestCaseItem,
     FetchStatementResult,
+    ImportStatementRequest,
     JudgeRunRequest,
     JudgeSummary,
     LinkedPracticeFolderItem,
     LinkPracticeFolderRequest,
     OfficialSolutionItem,
     OpenExternalRequest,
+    PracticeSettings,
     ProblemMeta,
     ProblemSolutionsResponse,
     ResetWorkspaceRequest,
@@ -282,6 +285,8 @@ async def session_cookie_middleware(request: Request, call_next):
         or _sanitize_session_id(request.cookies.get(SESSION_COOKIE_NAME))
     )
     response = await call_next(request)
+    if request.headers.get("access-control-request-private-network") == "true":
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
     if sid and request.cookies.get(SESSION_COOKIE_NAME) != sid:
         response.set_cookie(key=SESSION_COOKIE_NAME, value=sid, samesite="lax", httponly=False)
     return response
@@ -515,9 +520,56 @@ async def remove_linked_practice_folder(path: str = Query(...)):
 
 @app.post("/api/practice/enrich-cf")
 async def enrich_practice_cf_metadata(force: bool = Query(default=True)):
-    """Fetches/refreshes Codeforces API problemset cache and enriches linked CF sheets."""
+    """Fetches/refreshes Codeforces API & CSES indexes and enriches linked sheets."""
     ok, count, msg = await asyncio.to_thread(practice_registry.enrich_from_cf_api, force)
+    await asyncio.to_thread(practice_registry.enrich_from_cses_list, force)
     return {"success": ok, "cached_count": count, "message": msg, "folders": practice_registry.list_linked_folders()}
+
+
+@app.get("/api/practice/settings", response_model=PracticeSettings)
+def get_practice_settings() -> PracticeSettings:
+    """Returns persisted practice settings such as Codeforces handle."""
+    return practice_registry.get_settings()
+
+
+@app.put("/api/practice/settings", response_model=PracticeSettings)
+def update_practice_settings(payload: PracticeSettings) -> PracticeSettings:
+    """Persists practice settings cleanly."""
+    return practice_registry.save_settings(payload)
+
+
+@app.post("/api/practice/sync-cf-verdicts", response_model=CfVerdictSyncResponse)
+async def sync_practice_cf_verdicts(handle: str = Query(default="")) -> CfVerdictSyncResponse:
+    """Queries public Codeforces user.status API and matches accepted problems across linked sheets."""
+    eff_handle = handle.strip() or practice_registry.get_settings().cf_handle
+    return await asyncio.to_thread(practice_registry.sync_cf_user_verdicts, eff_handle)
+
+
+@app.post("/api/practice/fetch-all-cses")
+async def fetch_all_open_cses_statements():
+    """Fetches and caches all open CSES problem statements & examples locally."""
+    res = await asyncio.to_thread(practice_registry.fetch_all_cses_statements)
+    return {"success": True, **res}
+
+
+@app.post("/api/practice/import-statement", response_model=FetchStatementResult)
+@app.post("/api/practice/import-from-url", response_model=FetchStatementResult)
+async def import_practice_statement(payload: ImportStatementRequest) -> FetchStatementResult:
+    """
+    Imports HTML/text question statement & sample tests from browser bookmarklet or UI paste.
+    Matches explicitly by (contest_id, problem_id) or automatically by external URL.
+    """
+    try:
+        return await asyncio.to_thread(
+            practice_registry.save_imported_statement,
+            payload.contest_id,
+            payload.problem_id,
+            payload,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
 
 @app.post("/api/problems/{contest_id}/{problem_id}/fetch-statement", response_model=FetchStatementResult)
@@ -916,7 +968,7 @@ def _inject_obsidian_css(raw_html: str, prob: Optional[ProblemMeta] = None) -> s
 
 
 @app.get("/api/problems/{contest_id}/{problem_id}/statement")
-def get_problem_statement(
+async def get_problem_statement(
     contest_id: str,
     problem_id: str,
     format: str = Query(default="auto"),
@@ -940,11 +992,22 @@ def get_problem_statement(
                     headers={"Content-Disposition": "inline; filename=problem.pdf"},
                 )
 
+    # 0. Auto-fetch open CSES HTML statement & samples on first open if not yet cached
+    if prob.is_practice and prob.platform == "cses" and not (problem_dir / "statement.html").exists() and req_fmt != "pdf":
+        await asyncio.to_thread(practice_registry.fetch_cses_statement, contest_id, prob, True)
+
     # 1. Prefer HTML statements and wrap/override uniformly in Obsidian Dark Markdown v2
     for candidate in [problem_dir / "statement.html", problem_dir / "problem.html", problem_dir / "statement" / "problem.html"]:
         if candidate.exists() and candidate.is_file():
-            raw_html = _inject_obsidian_css(candidate.read_text(encoding="utf-8", errors="replace"), prob=banner_prob)
-            return HTMLResponse(content=raw_html)
+            raw_html = candidate.read_text(encoding="utf-8", errors="replace")
+            if prob.is_practice:
+                action_bar = practice_registry.render_practice_action_banner(contest, prob)
+                if re.search(r"<body[^>]*>", raw_html, re.IGNORECASE):
+                    raw_html = re.sub(r"(<body[^>]*>)", lambda m: m.group(1) + action_bar, raw_html, count=1, flags=re.IGNORECASE)
+                else:
+                    raw_html = action_bar + raw_html
+            styled_html = _inject_obsidian_css(raw_html, prob=banner_prob)
+            return HTMLResponse(content=styled_html)
 
     # 2. Markdown fallback if only .md exists
     for candidate in [problem_dir / "problem.md", problem_dir / "statement.md", problem_dir / "statement" / "problem.md"]:
@@ -1342,6 +1405,7 @@ async def stream_judge_execution(
         suite=suite,
         custom_tests_dir=custom_dir,
         sample_overrides_dir=sample_overrides_dir,
+        include_custom=(prob.is_practice and suite == "all"),
     )
     yield f"event: compile_success\ndata: {json.dumps({'total_tests': len(test_cases), 'compile_time_ms': compile_res.compile_time_ms})}\n\n"
 

@@ -23,13 +23,37 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _get(base_url: str, path: str, headers: dict[str, str] | None = None) -> tuple[int, str, bytes]:
+def _get(base_url: str, path: str, headers: dict[str, str] | None = None, timeout: int = 20) -> tuple[int, str, bytes]:
     req = urllib.request.Request(base_url + path, headers=headers or {})
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, (resp.headers.get("Content-Type") or ""), resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, (exc.headers.get("Content-Type") or ""), exc.read()
+
+
+def _request_json(
+    base_url: str,
+    path: str,
+    method: str = "POST",
+    payload: dict | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: int = 25,
+) -> tuple[int, dict]:
+    body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+    req_headers = dict(headers or {})
+    if payload is not None:
+        req_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(base_url + path, data=body, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            return exc.code, json.loads(raw)
+        except Exception:
+            return exc.code, {"detail": raw}
 
 
 def main() -> int:
@@ -159,6 +183,7 @@ def main() -> int:
         if tle900:
             a1904 = next((p for p in tle900["problems"] if p["problem_id"] == "A_1904"), None)
             assert a1904 is not None and a1904["platform"] == "codeforces" and "codeforces.com/problemset/problem/1904/A" in (a1904.get("external_url") or "")
+            assert "contest/1904/submit" in (a1904.get("cf_submit_url") or "")
             py_run_sc, _, py_sse = _get(
                 base_url,
                 f"/api/judge/run-stream?contest_id={tle900['contest_id']}&problem_id=A_1904&lang=python&suite=sample",
@@ -168,6 +193,75 @@ def main() -> int:
             py_sse_text = py_sse.decode("utf-8", errors="replace")
             assert '"overall_verdict":"AC"' in py_sse_text or '"overall_verdict": "AC"' in py_sse_text
             print("Verified TLE-900/A_1904 CF URL & Python AC sample run!")
+
+        # Verify CF API enrichment (contest+index AND title-named problems like Eating Queries -> 1676E)
+        if practice_sheets:
+            enr_sc, enr_data = _request_json(base_url, "/api/practice/enrich-cf", method="POST", timeout=35)
+            assert enr_sc == 200 and enr_data.get("success") is True, f"CF enrich failed: {enr_data}"
+            _, _, refreshed_bytes = _get(base_url, "/api/contests")
+            refreshed_sheets = [c for c in json.loads(refreshed_bytes.decode("utf-8")) if c.get("is_practice")]
+            bs_refreshed = next((s for s in refreshed_sheets if s["contest_id"].endswith("--binary-search")), None)
+            if bs_refreshed:
+                eq_ref = next((p for p in bs_refreshed["problems"] if "Eating" in p["name"]), None)
+                assert eq_ref is not None
+                assert eq_ref.get("cf_contest_id") == "1676" and eq_ref.get("cf_index") == "E", f"Expected Eating Queries -> 1676E, got {eq_ref}"
+                assert "contest/1676/submit" in (eq_ref.get("cf_submit_url") or "")
+                print(f"Verified CF title lookup: {eq_ref['name']} -> {eq_ref['cf_contest_id']}{eq_ref['cf_index']}")
+
+            # Verify CSES live statement auto-scrape + automatic sample test extraction (Counting Rooms / 1192)
+            cses_graph = next((s for s in refreshed_sheets if s["contest_id"].endswith("--cses--graph")), None)
+            if cses_graph:
+                cr_prob = next((p for p in cses_graph["problems"] if "Counting" in p["name"]), None)
+                assert cr_prob is not None, "Expected Counting Rooms in CSES/Graph"
+                cs_sc, _, cs_stmt = _get(base_url, f"/api/problems/{cses_graph['contest_id']}/{cr_prob['problem_id']}/statement", timeout=25)
+                cs_html = cs_stmt.decode("utf-8", errors="replace")
+                assert cs_sc == 200 and "obsidian-markdown-v2" in cs_html
+                assert "Counting Rooms" in cs_html and ("Time limit" in cs_html or "You are given a map" in cs_html), "Expected auto-scraped CSES statement content"
+                smp_sc2, _, smp_bytes2 = _get(base_url, f"/api/problems/{cses_graph['contest_id']}/{cr_prob['problem_id']}/sample-tests", headers=headers)
+                assert smp_sc2 == 200 and len(json.loads(smp_bytes2.decode("utf-8"))) >= 1
+                print(f"Verified CSES auto-scrape & sample extraction for {cr_prob['name']}!")
+
+            # Verify Bookmarklet / URL importer & raw statement importer (clean up synthetic cache afterwards)
+            if tle900:
+                a1904_stmt_cache = APP_ROOT / "practice_cache" / tle900["contest_id"] / "A_1904" / "statement.html"
+                had_cache = a1904_stmt_cache.exists()
+                prev_cache_bytes = a1904_stmt_cache.read_bytes() if had_cache else b""
+                try:
+                    imp_sc, imp_data = _request_json(
+                        base_url,
+                        "/api/practice/import-from-url",
+                        method="POST",
+                        payload={
+                            "url": "https://codeforces.com/problemset/problem/1904/A",
+                            "title": "A. Forked!",
+                            "statement_html": "<div class='problem-statement'><div class='header'><div class='title'>A. Forked!</div><div class='time-limit'>1 second</div></div><div><p>Lunchbox needs to fork two pieces.</p></div><div class='sample-tests'><div class='sample-test'><div class='input'><pre>1\n2 1\n0 0\n3 3\n</pre></div><div class='output'><pre>2\n</pre></div></div></div></div>",
+                            "samples": [{"input": "1\n2 1\n0 0\n3 3\n", "output": "2\n"}],
+                        },
+                        headers=headers,
+                    )
+                    assert imp_sc == 200 and imp_data.get("success") is True and imp_data.get("statement_fetched") is True
+                    st_chk_sc, _, st_chk_bytes = _get(base_url, f"/api/problems/{tle900['contest_id']}/A_1904/statement")
+                    assert st_chk_sc == 200 and "Lunchbox needs to fork two pieces" in st_chk_bytes.decode("utf-8", errors="replace")
+                    print("Verified Bookmarklet /api/practice/import-from-url & cached offline render!")
+                finally:
+                    if had_cache:
+                        a1904_stmt_cache.write_bytes(prev_cache_bytes)
+                    elif a1904_stmt_cache.exists():
+                        a1904_stmt_cache.unlink()
+
+            # Verify /api/practice/settings and /api/practice/sync-cf-verdicts (restore original cf_handle afterwards)
+            _, prev_settings = _request_json(base_url, "/api/practice/settings", method="GET")
+            try:
+                cf_sc, cf_sync = _request_json(base_url, "/api/practice/sync-cf-verdicts?handle=tourist", method="POST", timeout=35)
+                assert cf_sc == 200 and cf_sync.get("success") is True and cf_sync.get("total_cf_solved_keys", 0) > 0
+                print(f"Verified CF verdict sync API: {cf_sync['message']}")
+            finally:
+                _request_json(
+                    base_url,
+                    "/api/practice/settings",
+                    method="PUT",
+                    payload={"cf_handle": prev_settings.get("cf_handle", "")},
+                )
 
         pdf_contests = {"15oct-contest", "22oct-contest", "makeup-contest", "29oct-source"}
         total_problems = 0

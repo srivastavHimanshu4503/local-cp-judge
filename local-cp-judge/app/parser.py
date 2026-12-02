@@ -137,6 +137,7 @@ def get_problem_test_cases(
     suite: str = "all",
     custom_tests_dir: Optional[Path] = None,
     sample_overrides_dir: Optional[Path] = None,
+    include_custom: bool = False,
 ) -> list[TestCaseInfo]:
     """
     Scan and return test cases for the specified problem folder.
@@ -148,7 +149,7 @@ def get_problem_test_cases(
     suites_to_scan: list[str] = []
     if suite in ("sample", "all"):
         suites_to_scan.append("sample")
-    if suite in ("custom",):
+    if suite in ("custom",) or (suite == "all" and include_custom):
         suites_to_scan.append("custom")
     if suite in ("secret", "all"):
         suites_to_scan.append("secret")

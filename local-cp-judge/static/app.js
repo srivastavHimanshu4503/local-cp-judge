@@ -175,10 +175,24 @@ const elements = {
   btnClosePracticeDone: document.getElementById("btn-close-practice-done"),
   practiceFolderInput: document.getElementById("practice-folder-input"),
   btnLinkPracticeFolder: document.getElementById("btn-link-practice-folder"),
+  cfHandleInput: document.getElementById("cf-handle-input"),
+  btnSyncCfVerdicts: document.getElementById("btn-sync-cf-verdicts"),
   btnRescanPracticeFolders: document.getElementById("btn-rescan-practice-folders"),
   btnEnrichCfMetadata: document.getElementById("btn-enrich-cf-metadata"),
+  btnFetchAllCses: document.getElementById("btn-fetch-all-cses"),
   practiceModalStatus: document.getElementById("practice-modal-status"),
   practiceFoldersList: document.getElementById("practice-folders-list"),
+
+  // Import / Paste Problem Statement & Bookmarklet Modal
+  importStatementModal: document.getElementById("import-statement-modal"),
+  btnCloseImportModal: document.getElementById("btn-close-import-modal"),
+  btnCloseImportCancel: document.getElementById("btn-close-import-cancel"),
+  bookmarkletDragLink: document.getElementById("bookmarklet-drag-link"),
+  btnCopyBookmarklet: document.getElementById("btn-copy-bookmarklet"),
+  importStatementTextarea: document.getElementById("import-statement-textarea"),
+  importModalStatus: document.getElementById("import-modal-status"),
+  btnSaveImportedStatement: document.getElementById("btn-save-imported-statement"),
+  btnOpenCurrentExt: document.getElementById("btn-open-current-ext"),
 
   // Left Column (Statement, Submissions & Official Solution)
   panePdf: document.getElementById("pane-pdf"),
@@ -204,6 +218,7 @@ const elements = {
   solutionCodePre: document.getElementById("solution-code-pre"),
   pdfViewer: document.getElementById("pdf-viewer"),
   pdfFallback: document.getElementById("pdf-fallback"),
+  btnOpenImporter: document.getElementById("btn-open-importer"),
   btnTogglePdf: document.getElementById("btn-toggle-pdf"),
   btnOpenPdfExt: document.getElementById("btn-open-pdf-ext"),
   resizerCols: document.getElementById("resizer-cols"),
@@ -332,6 +347,11 @@ const elements = {
   lcBannerTitle: document.getElementById("lc-banner-title"),
   lcBannerSubtitle: document.getElementById("lc-banner-subtitle"),
   btnBannerChecklist: document.getElementById("btn-banner-checklist"),
+  lcPracticeSubmitBar: document.getElementById("lc-practice-submit-bar"),
+  btnSubmitExternal: document.getElementById("btn-submit-external"),
+  btnVerifyCfVerdict: document.getElementById("btn-verify-cf-verdict"),
+  btnStressVsOriginal: document.getElementById("btn-stress-vs-original"),
+  practiceSubmitMsg: document.getElementById("practice-submit-msg"),
   problemStatusPill: document.getElementById("problem-status-pill"),
   lcVerdictTitle: document.getElementById("lc-verdict-title"),
   lcPassedCounter: document.getElementById("lc-passed-counter"),
@@ -2633,6 +2653,16 @@ async function selectProblem(problemId) {
 
   // Render Statement (Unified Dark Markdown by default, optional PDF toggle) and Mockup Origin Header
   state.statementFormat = "auto";
+  if (elements.btnOpenImporter) {
+    elements.btnOpenImporter.style.display = (problem && problem.is_practice) ? "inline-flex" : "none";
+  }
+  if (elements.lcPracticeSubmitBar) {
+    elements.lcPracticeSubmitBar.style.display = "none";
+  }
+  if (elements.practiceSubmitMsg) {
+    elements.practiceSubmitMsg.style.display = "none";
+    elements.practiceSubmitMsg.textContent = "";
+  }
   updateDescriptionOriginHeader(problem);
   updateStatementViewer();
 
@@ -3164,6 +3194,27 @@ function renderLeetCodeResult(summary) {
       }
       if (elements.btnBannerChecklist) {
         elements.btnBannerChecklist.style.display = "none";
+      }
+    }
+  }
+
+  // Practice Submit Follow-Up Bar (Copy & Submit Externally, Verify CF Handle Verdict, Stress vs Original)
+  if (elements.lcPracticeSubmitBar) {
+    const prob = state.activeProblem;
+    const isPractice = Boolean(prob && prob.is_practice);
+    elements.lcPracticeSubmitBar.style.display = isPractice ? "flex" : "none";
+    if (isPractice) {
+      if (elements.btnSubmitExternal) {
+        const submitUrl = prob.cf_submit_url || prob.external_url || "";
+        elements.btnSubmitExternal.style.display = submitUrl ? "inline-flex" : "none";
+      }
+      if (elements.btnVerifyCfVerdict) {
+        const isCf = prob.platform === "codeforces" || Boolean(prob.cf_contest_id);
+        elements.btnVerifyCfVerdict.style.display = isCf ? "inline-flex" : "none";
+      }
+      if (elements.btnStressVsOriginal) {
+        const hasOrig = Boolean(prob.source_file_map && Object.keys(prob.source_file_map).length > 0);
+        elements.btnStressVsOriginal.style.display = hasOrig ? "inline-flex" : "none";
       }
     }
   }
@@ -4058,6 +4109,7 @@ async function openPracticeFoldersModal() {
   if (!elements.practiceFoldersModal) return;
   setPracticeModalStatus("");
   elements.practiceFoldersModal.style.display = "flex";
+  await loadPracticeSettings();
   try {
     const res = await fetch("/api/practice/folders");
     if (res.ok) {
@@ -4125,13 +4177,253 @@ async function enrichPracticeCfMetadata() {
     if (data.folders) renderPracticeFoldersList(data.folders);
     setPracticeModalStatus(data.message || "Codeforces sync completed.", !data.success);
     if (data.success) {
+      const keepProbId = state.activeProblemId;
       await loadContestsList(state.activeContestId);
+      if (state.activeContestId && keepProbId) {
+        await selectContest(state.activeContestId, keepProbId);
+      }
     }
   } catch (err) {
     setPracticeModalStatus(`Sync error: ${err.message}`, true);
   } finally {
     elements.btnEnrichCfMetadata.disabled = false;
   }
+}
+
+async function fetchAllCsesStatements() {
+  if (!elements.btnFetchAllCses) return;
+  elements.btnFetchAllCses.disabled = true;
+  setPracticeModalStatus("Fetching CSES problem statements & sample testcases...");
+  try {
+    const res = await fetch("/api/practice/fetch-all-cses", { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "CSES fetch failed");
+    setPracticeModalStatus(`CSES fetch complete: ${data.fetched || 0} statement(s) cached offline (${data.failed || 0} skipped/failed).`);
+    if (state.activeProblem && state.activeProblem.platform === "cses") {
+      await updateStatementViewer();
+      await loadSampleTestsList();
+    }
+  } catch (err) {
+    setPracticeModalStatus(`CSES error: ${err.message}`, true);
+  } finally {
+    elements.btnFetchAllCses.disabled = false;
+  }
+}
+
+async function loadPracticeSettings() {
+  try {
+    const res = await fetch("/api/practice/settings");
+    if (!res.ok) return;
+    const data = await res.json();
+    state.cfHandle = data.cf_handle || "";
+    if (elements.cfHandleInput && !elements.cfHandleInput.value) {
+      elements.cfHandleInput.value = state.cfHandle;
+    }
+  } catch (err) {
+    // Ignore transient settings read failure
+  }
+}
+
+async function syncCfVerdicts(handleOverride = null, fromSubmitBar = false) {
+  let handle = (handleOverride || (elements.cfHandleInput ? elements.cfHandleInput.value : "") || state.cfHandle || "").trim();
+  if (!handle) {
+    if (fromSubmitBar) {
+      handle = (prompt("Enter your Codeforces handle to check accepted submissions:", state.cfHandle || "") || "").trim();
+      if (!handle) return;
+    } else {
+      setPracticeModalStatus("Enter your Codeforces handle first (e.g. tourist).", true);
+      return;
+    }
+  }
+  state.cfHandle = handle;
+  if (elements.cfHandleInput) elements.cfHandleInput.value = handle;
+
+  if (fromSubmitBar && elements.practiceSubmitMsg) {
+    elements.practiceSubmitMsg.style.display = "inline-block";
+    elements.practiceSubmitMsg.textContent = `Checking Codeforces submissions for ${handle}...`;
+  } else {
+    setPracticeModalStatus(`Fetching Codeforces submissions for "${handle}"...`);
+  }
+  if (elements.btnSyncCfVerdicts) elements.btnSyncCfVerdicts.disabled = true;
+  if (elements.btnVerifyCfVerdict) elements.btnVerifyCfVerdict.disabled = true;
+
+  try {
+    const res = await fetch(`/api/practice/sync-cf-verdicts?handle=${encodeURIComponent(handle)}`, { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Failed to query Codeforces API");
+
+    let activeMatched = false;
+    (data.matched_problems || []).forEach((m) => {
+      setProblemChecklistState(m.contest_id, m.problem_id, true, "cf_api");
+      if (m.problem_id) {
+        if (m.contest_id === state.activeContestId) {
+          state.problemStatuses[m.problem_id] = { verdict: "AC", timestamp: Date.now() };
+          if (m.problem_id === state.activeProblemId) activeMatched = true;
+        }
+      }
+    });
+    saveProblemStatuses();
+    if (state.contestMeta && state.contestMeta.problems) {
+      renderProblemTabs(state.contestMeta.problems);
+    }
+    updateProblemStatusPill();
+
+    const msg = data.message || `Synced ${handle}.`;
+    if (fromSubmitBar && elements.practiceSubmitMsg) {
+      elements.practiceSubmitMsg.style.display = "inline-block";
+      elements.practiceSubmitMsg.textContent = activeMatched
+        ? `Verified AC on Codeforces for ${handle}! Checklist updated.`
+        : `${msg} (Current problem not yet AC on ${handle}.)`;
+    } else {
+      setPracticeModalStatus(msg, !data.success);
+    }
+  } catch (err) {
+    if (fromSubmitBar && elements.practiceSubmitMsg) {
+      elements.practiceSubmitMsg.style.display = "inline-block";
+      elements.practiceSubmitMsg.textContent = `CF verify failed: ${err.message}`;
+    } else {
+      setPracticeModalStatus(err.message, true);
+    }
+  } finally {
+    if (elements.btnSyncCfVerdicts) elements.btnSyncCfVerdicts.disabled = false;
+    if (elements.btnVerifyCfVerdict) elements.btnVerifyCfVerdict.disabled = false;
+  }
+}
+
+function buildImportBookmarkletHref() {
+  const apiUrl = `${window.location.origin}/api/practice/import-from-url`;
+  const parts = [
+    "(function(){",
+    "var stmt=document.querySelector('.problem-statement')||document.querySelector('div.md')||document.querySelector('.content');",
+    "var html=stmt?stmt.outerHTML:'';",
+    "var text=(stmt?stmt.innerText:document.body.innerText)||'';",
+    "var samples=[];",
+    "document.querySelectorAll('.sample-test').forEach(function(box){",
+    "var ins=box.querySelectorAll('.input pre');",
+    "var outs=box.querySelectorAll('.output pre');",
+    "for(var i=0;i<Math.min(ins.length,outs.length);i++){",
+    "var lines=ins[i].querySelectorAll('div.test-example-line');",
+    "var inTxt=lines.length?Array.from(lines).map(function(d){return d.innerText;}).join('\\n'):ins[i].innerText;",
+    "samples.push({input:inTxt.trimEnd()+'\\n',output:outs[i].innerText.trimEnd()+'\\n'});",
+    "}",
+    "});",
+    "var tEl=document.querySelector('.problem-statement .header .title')||document.querySelector('h1');",
+    "var title=tEl?tEl.innerText.trim():document.title;",
+    `fetch('${apiUrl}',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:location.href,title:title,statement_html:html,raw_text:text,samples:samples})})`,
+    ".then(function(r){return r.json();})",
+    ".then(function(d){alert('Local CP Judge: '+(d.message||(d.success?'Imported!':'Failed')));})",
+    `.catch(function(e){alert('Local CP Judge error (is server running at ${window.location.origin}?): '+e);});`,
+    "})();",
+  ];
+  return "javascript:" + encodeURIComponent(parts.join(""));
+}
+
+function setImportModalStatus(msg, isError = false) {
+  if (!elements.importModalStatus) return;
+  if (!msg) {
+    elements.importModalStatus.style.display = "none";
+    elements.importModalStatus.textContent = "";
+    return;
+  }
+  elements.importModalStatus.style.display = "block";
+  elements.importModalStatus.textContent = msg;
+  elements.importModalStatus.className = `practice-modal-status${isError ? " error" : ""}`;
+}
+
+function openImportStatementModal() {
+  if (!elements.importStatementModal) return;
+  setImportModalStatus("");
+  if (elements.importStatementTextarea) elements.importStatementTextarea.value = "";
+  if (elements.bookmarkletDragLink) {
+    elements.bookmarkletDragLink.setAttribute("href", buildImportBookmarkletHref());
+  }
+  if (elements.btnOpenCurrentExt) {
+    const ext = state.activeProblem && state.activeProblem.external_url;
+    elements.btnOpenCurrentExt.style.display = ext ? "inline-flex" : "none";
+  }
+  elements.importStatementModal.style.display = "flex";
+  refreshIcons();
+}
+
+async function saveImportedStatement() {
+  if (!state.activeContestId || !state.activeProblemId || !elements.importStatementTextarea) return;
+  const raw = elements.importStatementTextarea.value.trim();
+  if (!raw) {
+    setImportModalStatus("Paste problem text or HTML first before saving.", true);
+    return;
+  }
+  const looksLikeHtml = /<(div|p|section|html|article)\b/i.test(raw);
+  const payload = {
+    contest_id: state.activeContestId,
+    problem_id: state.activeProblemId,
+    url: (state.activeProblem && state.activeProblem.external_url) || null,
+    title: (state.activeProblem && state.activeProblem.name) || null,
+    statement_html: looksLikeHtml ? raw : null,
+    raw_text: looksLikeHtml ? null : raw,
+    samples: [],
+  };
+
+  if (elements.btnSaveImportedStatement) elements.btnSaveImportedStatement.disabled = true;
+  setImportModalStatus("Saving statement & extracting sample tests...");
+  try {
+    const res = await fetch("/api/practice/import-statement", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Import failed");
+    setImportModalStatus(data.message || "Statement saved offline!", !data.success);
+    if (data.success) {
+      const keepProblemId = state.activeProblemId;
+      await selectContest(state.activeContestId, keepProblemId);
+      setTimeout(() => {
+        if (elements.importStatementModal) elements.importStatementModal.style.display = "none";
+      }, 650);
+    }
+  } catch (err) {
+    setImportModalStatus(`Error: ${err.message}`, true);
+  } finally {
+    if (elements.btnSaveImportedStatement) elements.btnSaveImportedStatement.disabled = false;
+  }
+}
+
+async function submitPracticeOnExternalJudge() {
+  const prob = state.activeProblem;
+  if (!prob) return;
+  const code = getEditorCode();
+  let copied = false;
+  if (code && navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(code);
+      copied = true;
+    } catch (err) {
+      copied = false;
+    }
+  }
+  const submitUrl = prob.cf_submit_url || prob.external_url;
+  if (submitUrl) {
+    window.open(submitUrl, "_blank", "noopener");
+  }
+  if (elements.practiceSubmitMsg) {
+    elements.practiceSubmitMsg.style.display = "inline-block";
+    elements.practiceSubmitMsg.textContent = copied
+      ? "Workspace code copied to clipboard! Paste & submit on the opened judge tab."
+      : "Opened online judge Submit page.";
+  }
+}
+
+async function runStressVsOriginal() {
+  setConsoleView("stress");
+  if (elements.stressRefSelect) {
+    const acceptedOpt = Array.from(elements.stressRefSelect.options).find((o) =>
+      o.value && o.value.startsWith("submissions/accepted/")
+    );
+    if (acceptedOpt) {
+      elements.stressRefSelect.value = acceptedOpt.value;
+    }
+  }
+  await runStressTest();
 }
 
 // =====================================================================
@@ -4219,14 +4511,81 @@ function initEventListeners() {
   if (elements.btnEnrichCfMetadata) {
     elements.btnEnrichCfMetadata.addEventListener("click", enrichPracticeCfMetadata);
   }
+  if (elements.btnFetchAllCses) {
+    elements.btnFetchAllCses.addEventListener("click", fetchAllCsesStatements);
+  }
+  if (elements.btnSyncCfVerdicts) {
+    elements.btnSyncCfVerdicts.addEventListener("click", () => syncCfVerdicts(null, false));
+  }
+  if (elements.cfHandleInput) {
+    elements.cfHandleInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") syncCfVerdicts(null, false);
+    });
+  }
 
-  // Listen for iframe postMessage when Codeforces metadata is synced inline
-  window.addEventListener("message", async (evt) => {
-    if (evt && evt.data && evt.data.type === "practice_problem_updated") {
-      await loadContestsList(state.activeContestId);
-      if (evt.data.problemId) {
-        await selectProblem(evt.data.problemId);
+  // Import Statement & Bookmarklet Modal
+  if (elements.btnOpenImporter) {
+    elements.btnOpenImporter.addEventListener("click", openImportStatementModal);
+  }
+  if (elements.btnCloseImportModal && elements.importStatementModal) {
+    elements.btnCloseImportModal.addEventListener("click", () => {
+      elements.importStatementModal.style.display = "none";
+    });
+    elements.importStatementModal.addEventListener("click", (e) => {
+      if (e.target === elements.importStatementModal) {
+        elements.importStatementModal.style.display = "none";
       }
+    });
+  }
+  if (elements.btnCloseImportCancel && elements.importStatementModal) {
+    elements.btnCloseImportCancel.addEventListener("click", () => {
+      elements.importStatementModal.style.display = "none";
+    });
+  }
+  if (elements.btnSaveImportedStatement) {
+    elements.btnSaveImportedStatement.addEventListener("click", saveImportedStatement);
+  }
+  if (elements.btnCopyBookmarklet) {
+    elements.btnCopyBookmarklet.addEventListener("click", async () => {
+      const href = buildImportBookmarkletHref();
+      try {
+        await navigator.clipboard.writeText(href);
+        setImportModalStatus("Bookmarklet URL copied! Create a bookmark and paste it into the URL field.");
+      } catch (err) {
+        setImportModalStatus("Could not access clipboard — drag 'Send to Local CP Judge' directly to your bookmarks bar.");
+      }
+    });
+  }
+  if (elements.btnOpenCurrentExt) {
+    elements.btnOpenCurrentExt.addEventListener("click", () => {
+      if (state.activeProblem && state.activeProblem.external_url) {
+        window.open(state.activeProblem.external_url, "_blank", "noopener");
+      }
+    });
+  }
+
+  // Practice Submit Follow-Up Actions
+  if (elements.btnSubmitExternal) {
+    elements.btnSubmitExternal.addEventListener("click", submitPracticeOnExternalJudge);
+  }
+  if (elements.btnVerifyCfVerdict) {
+    elements.btnVerifyCfVerdict.addEventListener("click", () => syncCfVerdicts(null, true));
+  }
+  if (elements.btnStressVsOriginal) {
+    elements.btnStressVsOriginal.addEventListener("click", runStressVsOriginal);
+  }
+
+  // Listen for iframe postMessage when Codeforces metadata or importer is triggered inline
+  window.addEventListener("message", async (evt) => {
+    if (!evt || !evt.data) return;
+    if (evt.data.type === "practice_problem_updated") {
+      const targetProbId = evt.data.problemId || state.activeProblemId;
+      await loadContestsList(state.activeContestId);
+      if (state.activeContestId && targetProbId) {
+        await selectContest(state.activeContestId, targetProbId);
+      }
+    } else if (evt.data.type === "open_practice_importer") {
+      openImportStatementModal();
     }
   });
 
@@ -4975,6 +5334,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   initMonacoEditor();
   await fetchToolchainStatus();
   await loadContestsList();
+  await loadPracticeSettings();
   await syncChecklistWithServer();
   refreshIcons();
 });
