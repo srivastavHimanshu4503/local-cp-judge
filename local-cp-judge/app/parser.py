@@ -235,23 +235,25 @@ def get_problem_test_cases(
 def resolve_problem_template(problem_dir: Path, lang: str) -> Optional[Path]:
     """
     Returns a problem-specific starter template under problem_dir/template/
-    for 'python' or 'java', or None if no problem-specific template exists.
-    Checks standard naming conventions (solution.py/main.py, Main.java/main.java).
+    for 'python', 'java', or 'cpp', or None if no problem-specific template exists.
+    Checks standard naming conventions (solution.py/main.py, Main.java/main.java, solution.cpp/main.cpp).
     """
     prob_template_dir = problem_dir / "template"
     if not prob_template_dir.exists() or not prob_template_dir.is_dir():
         return None
 
     lang_key = lang.lower()
-    if lang_key in ("python", "py"):
-        candidates = ("solution.py", "main.py")
-        ext = ".py"
-    elif lang_key == "java":
-        candidates = ("Main.java", "main.java", "solution.java")
-        ext = ".java"
-    else:
+    lang_map = {
+        "python": (("solution.py", "main.py"), (".py",)),
+        "py": (("solution.py", "main.py"), (".py",)),
+        "java": (("Main.java", "main.java", "solution.java"), (".java",)),
+        "cpp": (("solution.cpp", "main.cpp", "Solution.cpp"), (".cpp", ".cc", ".cxx")),
+        "c++": (("solution.cpp", "main.cpp", "Solution.cpp"), (".cpp", ".cc", ".cxx")),
+    }
+    if lang_key not in lang_map:
         return None
 
+    candidates, exts = lang_map[lang_key]
     for name in candidates:
         cand = prob_template_dir / name
         if cand.exists() and cand.is_file() and not is_ignored_path(cand):
@@ -260,11 +262,18 @@ def resolve_problem_template(problem_dir: Path, lang: str) -> Optional[Path]:
     matches = sorted(
         (
             f for f in prob_template_dir.iterdir()
-            if f.is_file() and not is_ignored_path(f) and f.suffix.lower() == ext
+            if f.is_file() and not is_ignored_path(f) and f.suffix.lower() in exts
         ),
         key=lambda p: natural_sort_key(p.name),
     )
     return matches[0] if matches else None
+
+
+LANG_WORKSPACE_SPECS = (
+    ("python", "solution.py", "python_template.py"),
+    ("java", "Main.java", "java_template.java"),
+    ("cpp", "solution.cpp", "cpp_template.cpp"),
+)
 
 
 def scaffold_problem_workspace(
@@ -277,8 +286,8 @@ def scaffold_problem_workspace(
 ) -> tuple[Path, dict[str, str]]:
     """
     Initializes <problem_dir>/workspace/ and .build/ directory.
-    Copies problem-specific starter templates (solution.py, Main.java) when provided
-    under template/ without overwriting existing user files; creates empty files otherwise.
+    Copies problem-specific starter templates (or global fallback templates) when not yet
+    initialized without overwriting existing non-empty user files.
     Generates VS Code CPH (.cph/) test configuration files.
     """
     workspace_dir = problem_dir / "workspace"
@@ -289,40 +298,23 @@ def scaffold_problem_workspace(
     build_dir.mkdir(parents=True, exist_ok=True)
     cph_dir.mkdir(parents=True, exist_ok=True)
 
-    py_target = workspace_dir / "solution.py"
-    java_target = workspace_dir / "Main.java"
+    target_files: list[Path] = []
+    files_dict: dict[str, str] = {}
 
-    py_src = resolve_problem_template(problem_dir, "python")
-    java_src = resolve_problem_template(problem_dir, "java")
-
-    # Treat 0-byte files as un-initialized so the global template is applied.
-    py_uninitialized = py_target.exists() and py_target.stat().st_size == 0
-    java_uninitialized = java_target.exists() and java_target.stat().st_size == 0
-
-    # Global fallback templates (python_template.py / java_template.java)
-    global_py_tpl = templates_dir / "python_template.py"
-    global_java_tpl = templates_dir / "java_template.java"
-
-    if not py_target.exists() or py_uninitialized:
-        if py_src and py_src.exists():
-            shutil.copy2(py_src, py_target)
-        elif global_py_tpl.exists():
-            shutil.copy2(global_py_tpl, py_target)
-        else:
-            py_target.write_text("", encoding="utf-8")
-
-    if not java_target.exists() or java_uninitialized:
-        if java_src and java_src.exists():
-            shutil.copy2(java_src, java_target)
-        elif global_java_tpl.exists():
-            shutil.copy2(global_java_tpl, java_target)
-        else:
-            java_target.write_text("", encoding="utf-8")
-
-    files_dict = {
-        "python": str(py_target.resolve()),
-        "java": str(java_target.resolve()),
-    }
+    for lang_key, filename, global_tpl_name in LANG_WORKSPACE_SPECS:
+        target = workspace_dir / filename
+        uninitialized = target.exists() and target.stat().st_size == 0
+        if not target.exists() or uninitialized:
+            prob_src = resolve_problem_template(problem_dir, lang_key)
+            global_tpl = templates_dir / global_tpl_name
+            if prob_src and prob_src.exists():
+                shutil.copy2(prob_src, target)
+            elif global_tpl.exists():
+                shutil.copy2(global_tpl, target)
+            else:
+                target.write_text("", encoding="utf-8")
+        target_files.append(target)
+        files_dict[lang_key] = str(target.resolve())
 
     # Generate VS Code CPH extension test configurations
     cph_tests: list[dict[str, object]] = []
@@ -349,7 +341,7 @@ def scaffold_problem_workspace(
             "output": ans_content,
         })
 
-    for target_file in (py_target, java_target):
+    for target_file in target_files:
         cph_config = {
             "name": problem_name,
             "url": "",
@@ -723,13 +715,13 @@ def _attach_mock_sources(contest_dir: Path, meta: ContestMeta) -> ContestMeta:
 
 
 def _meta_needs_refresh(contest_dir: Path, meta: ContestMeta) -> bool:
-    """Detects stale contest_meta.json missing statement flags, accepted solutions, mock origin, or removed cpp entries."""
+    """Detects stale contest_meta.json missing statement flags, accepted solutions, mock origin, or cpp entries."""
     known = KNOWN_CONTEST_SCHEDULE.get(meta.contest_id.lower())
     if known and meta.title != known[2]:
         return True
     has_mock_sources = (contest_dir / "mock_quiz_sources.json").exists()
     for p in meta.problems:
-        if "cpp" in p.files:
+        if "cpp" not in p.files:
             return True
         if has_mock_sources and not p.source_contest_id:
             return True

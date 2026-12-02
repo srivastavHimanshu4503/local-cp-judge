@@ -31,12 +31,16 @@ from app.models import (
     CustomRunResult,
     CustomTestCaseCreate,
     CustomTestCaseItem,
+    FetchStatementResult,
     JudgeRunRequest,
     JudgeSummary,
+    LinkedPracticeFolderItem,
+    LinkPracticeFolderRequest,
     OfficialSolutionItem,
     OpenExternalRequest,
     ProblemMeta,
     ProblemSolutionsResponse,
+    ResetWorkspaceRequest,
     SampleTestCaseItem,
     SampleTestCaseUpdate,
     StressTestRequest,
@@ -55,6 +59,7 @@ from app.parser import (
     natural_sort_key,
     resolve_problem_template,
 )
+from app.practice import PracticeRegistry, is_practice_contest_id
 from app.runner import (
     check_toolchains,
     compile_source,
@@ -74,6 +79,8 @@ USER_WORKSPACES_ROOT.mkdir(parents=True, exist_ok=True)
 TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
+practice_registry = PracticeRegistry(BASE_DIR)
+
 SESSION_COOKIE_NAME = "cp_session_id"
 SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_\-]{8,64}$")
 
@@ -81,24 +88,37 @@ LANG_FILENAMES = {
     "python": "solution.py",
     "py": "solution.py",
     "java": "Main.java",
+    "cpp": "solution.cpp",
+    "c++": "solution.cpp",
 }
 
 EXTENSION_TO_LANG = {
     ".py": "python",
     ".java": "java",
+    ".cpp": "cpp",
+    ".cc": "cpp",
+    ".cxx": "cpp",
+}
+
+GLOBAL_TEMPLATES = {
+    "python": "python_template.py",
+    "java": "java_template.java",
+    "cpp": "cpp_template.cpp",
 }
 
 
 def _resolve_supported_lang(lang: str) -> str:
-    """Validates and normalizes language to 'python' or 'java'."""
+    """Validates and normalizes language to 'python', 'java', or 'cpp'."""
     lang_key = (lang or "").lower().strip()
     if lang_key in ("python", "py"):
         return "python"
     if lang_key == "java":
         return "java"
+    if lang_key in ("cpp", "c++"):
+        return "cpp"
     raise HTTPException(
         status_code=status.HTTP_400_BAD_REQUEST,
-        detail=f"Unsupported language '{lang}'. Only Python and Java are supported.",
+        detail=f"Unsupported language '{lang}'. Supported: Python, Java, C++.",
     )
 
 app = FastAPI(
@@ -143,45 +163,95 @@ def _is_local_request(request: Request) -> bool:
     return host in ("127.0.0.1", "::1", "localhost")
 
 
-def _seed_user_workspace(shared_problem_dir: Path, workspace_dir: Path) -> None:
-    """Initializes an isolated per-user workspace strictly from problem templates (or empty files)."""
+def _seed_single_workspace_file(
+    shared_problem_dir: Path,
+    target_file: Path,
+    lang_key: str,
+    prob: Optional[ProblemMeta] = None,
+    prefer_original: bool = True,
+) -> None:
+    """
+    Populates target_file without overwriting non-empty user edits unless called explicitly.
+    For practice problems, performs read-only copy-on-edit from source_file_map if prefer_original=True.
+    Falls back to problem-specific template/ or global language template.
+    """
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+    if prefer_original and prob and prob.source_file_map.get(lang_key):
+        src_orig = Path(prob.source_file_map[lang_key])
+        if src_orig.exists() and src_orig.is_file() and src_orig.stat().st_size > 0:
+            shutil.copy2(src_orig, target_file)
+            return
+
+    prob_tpl = resolve_problem_template(shared_problem_dir, lang_key)
+    global_tpl = TEMPLATES_DIR / GLOBAL_TEMPLATES[lang_key]
+    if prob_tpl and prob_tpl.exists():
+        shutil.copy2(prob_tpl, target_file)
+    elif global_tpl.exists():
+        shutil.copy2(global_tpl, target_file)
+    else:
+        target_file.write_text("", encoding="utf-8")
+
+
+def _seed_user_workspace(
+    shared_problem_dir: Path,
+    workspace_dir: Path,
+    prob: Optional[ProblemMeta] = None,
+) -> None:
+    """Initializes an isolated per-user workspace from read-only source/templates without touching originals."""
     workspace_dir.mkdir(parents=True, exist_ok=True)
-    for lang_key, fname in (("python", "solution.py"), ("java", "Main.java")):
-        dst = workspace_dir / fname
-        if not dst.exists():
-            prob_tpl = resolve_problem_template(shared_problem_dir, lang_key)
-            if prob_tpl and prob_tpl.exists():
-                shutil.copy2(prob_tpl, dst)
-            else:
-                dst.write_text("", encoding="utf-8")
+    for lang_key in ("python", "java", "cpp"):
+        dst = workspace_dir / LANG_FILENAMES[lang_key]
+        uninitialized = dst.exists() and dst.stat().st_size == 0
+        if not dst.exists() or uninitialized:
+            _seed_single_workspace_file(shared_problem_dir, dst, lang_key, prob=prob, prefer_original=True)
 
 
 def get_problem_dirs(
     contest_id: str,
     problem_id: str,
     session_id: Optional[str] = None,
+    prob: Optional[ProblemMeta] = None,
 ) -> tuple[Path, Path, Path, Path]:
     """
     Resolves (shared_problem_dir, workspace_dir, build_dir, custom_tests_dir).
-    Shared contest data/statements/submissions remain read-only in WORKSPACES_ROOT.
+    Shared contest data/statements/submissions remain read-only in WORKSPACES_ROOT or practice_cache.
     User code, builds, and custom tests live in isolated user_workspaces/<session_id>/ folders.
+    Original linked folders (e.g. E:\\CP Practice) are NEVER written to.
     """
-    shared_dir = WORKSPACES_ROOT / contest_id / problem_id
-    sid = _sanitize_session_id(session_id)
-    if sid:
+    if prob is None and is_practice_contest_id(contest_id):
+        _, prob = get_contest_and_problem(contest_id, problem_id)
+
+    if prob and prob.is_practice:
+        shared_dir = practice_registry.get_cache_problem_dir(contest_id, problem_id)
+        shared_dir.mkdir(parents=True, exist_ok=True)
+        sid = _sanitize_session_id(session_id) or "default"
         user_prob_dir = USER_WORKSPACES_ROOT / sid / contest_id / problem_id
         workspace_dir = user_prob_dir / "workspace"
         custom_dir = user_prob_dir / "custom_tests"
-        _seed_user_workspace(shared_dir, workspace_dir)
+        _seed_user_workspace(shared_dir, workspace_dir, prob=prob)
     else:
-        workspace_dir = shared_dir / "workspace"
-        workspace_dir.mkdir(parents=True, exist_ok=True)
-        custom_dir = shared_dir / "custom_tests"
+        shared_dir = WORKSPACES_ROOT / contest_id / problem_id
+        sid = _sanitize_session_id(session_id)
+        if sid:
+            user_prob_dir = USER_WORKSPACES_ROOT / sid / contest_id / problem_id
+            workspace_dir = user_prob_dir / "workspace"
+            custom_dir = user_prob_dir / "custom_tests"
+            _seed_user_workspace(shared_dir, workspace_dir, prob=prob)
+        else:
+            workspace_dir = shared_dir / "workspace"
+            workspace_dir.mkdir(parents=True, exist_ok=True)
+            custom_dir = shared_dir / "custom_tests"
 
     build_dir = workspace_dir / ".build"
     build_dir.mkdir(parents=True, exist_ok=True)
     custom_dir.mkdir(parents=True, exist_ok=True)
     return shared_dir, workspace_dir, build_dir, custom_dir
+
+
+def _get_shared_problem_dir(contest_id: str, prob: ProblemMeta) -> Path:
+    if prob.is_practice:
+        return practice_registry.get_cache_problem_dir(contest_id, prob.problem_id)
+    return WORKSPACES_ROOT / contest_id / prob.problem_id
 
 
 def _get_sample_overrides_dir(
@@ -193,12 +263,13 @@ def _get_sample_overrides_dir(
     Returns per-session directory for edited sample testcases without ever touching
     canonical problem data/sample or data/secret files.
     """
-    shared_dir = WORKSPACES_ROOT / contest_id / problem_id
     sid = _sanitize_session_id(session_id)
-    if sid:
+    if is_practice_contest_id(contest_id):
+        sample_dir = USER_WORKSPACES_ROOT / (sid or "default") / contest_id / problem_id / "sample_overrides"
+    elif sid:
         sample_dir = USER_WORKSPACES_ROOT / sid / contest_id / problem_id / "sample_overrides"
     else:
-        sample_dir = shared_dir / "workspace" / "sample_overrides"
+        sample_dir = WORKSPACES_ROOT / contest_id / problem_id / "workspace" / "sample_overrides"
     sample_dir.mkdir(parents=True, exist_ok=True)
     return sample_dir
 
@@ -217,14 +288,22 @@ async def session_cookie_middleware(request: Request, call_next):
 
 
 def get_contest_and_problem(contest_id: str, problem_id: str) -> tuple[ContestMeta, ProblemMeta]:
-    """Resolves contest and problem metadata from workspaces, or raises 404 HTTPException."""
-    try:
-        contest = load_contest(contest_id, WORKSPACES_ROOT)
-    except FileNotFoundError:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Contest '{contest_id}' not found in workspaces."
-        )
+    """Resolves contest or practice sheet metadata, or raises 404 HTTPException."""
+    if is_practice_contest_id(contest_id):
+        contest = practice_registry.get_sheet(contest_id)
+        if not contest:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Practice sheet '{contest_id}' not found."
+            )
+    else:
+        try:
+            contest = load_contest(contest_id, WORKSPACES_ROOT)
+        except FileNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Contest '{contest_id}' not found in workspaces."
+            )
 
     for p in contest.problems:
         if p.problem_id == problem_id:
@@ -372,15 +451,26 @@ async def create_or_shuffle_mock_quiz(
 
 
 @app.get("/api/contests", response_model=list[ContestMeta])
-def list_all_contests() -> list[ContestMeta]:
-    """Lists all imported contests in workspaces_root."""
+def list_all_contests(include_practice: bool = Query(default=True)) -> list[ContestMeta]:
+    """Lists all imported contests in workspaces_root plus linked CP practice sheets."""
     _ensure_mock_quiz_exists()
-    return list_contests(WORKSPACES_ROOT)
+    contests = list_contests(WORKSPACES_ROOT)
+    if include_practice:
+        contests.extend(practice_registry.list_sheets())
+    return contests
 
 
 @app.get("/api/contests/{contest_id}", response_model=ContestMeta)
 def get_single_contest(contest_id: str) -> ContestMeta:
-    """Returns details and problem catalog for a specific contest."""
+    """Returns details and problem catalog for a specific contest or practice sheet."""
+    if is_practice_contest_id(contest_id):
+        sheet = practice_registry.get_sheet(contest_id)
+        if sheet:
+            return sheet
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Practice sheet '{contest_id}' not found."
+        )
     try:
         return load_contest(contest_id, WORKSPACES_ROOT)
     except FileNotFoundError:
@@ -388,6 +478,81 @@ def get_single_contest(contest_id: str) -> ContestMeta:
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Contest '{contest_id}' not found."
         )
+
+
+@app.get("/api/practice/folders", response_model=list[LinkedPracticeFolderItem])
+def get_linked_practice_folders() -> list[LinkedPracticeFolderItem]:
+    """Returns all linked local CP practice folders with discovered sheet and problem counts."""
+    return practice_registry.list_linked_folders()
+
+
+@app.post("/api/practice/folders", response_model=LinkedPracticeFolderItem)
+async def add_linked_practice_folder(payload: LinkPracticeFolderRequest) -> LinkedPracticeFolderItem:
+    """Links an existing local CP practice folder (e.g. E:\\CP Practice) as read-only source."""
+    try:
+        return await asyncio.to_thread(practice_registry.link_folder, payload.path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Failed to link folder: {exc}")
+
+
+@app.post("/api/practice/folders/rescan", response_model=list[LinkedPracticeFolderItem])
+async def rescan_linked_practice_folders() -> list[LinkedPracticeFolderItem]:
+    """Rescans all linked practice directories to pick up new files or .cph test cases."""
+    await asyncio.to_thread(practice_registry.rescan_all)
+    return practice_registry.list_linked_folders()
+
+
+@app.delete("/api/practice/folders")
+async def remove_linked_practice_folder(path: str = Query(...)):
+    """Unlinks a local CP practice folder without deleting any original files on disk."""
+    removed = await asyncio.to_thread(practice_registry.unlink_folder, path)
+    if not removed:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Linked folder not found.")
+    return {"status": "unlinked", "path": path, "folders": practice_registry.list_linked_folders()}
+
+
+@app.post("/api/practice/enrich-cf")
+async def enrich_practice_cf_metadata(force: bool = Query(default=True)):
+    """Fetches/refreshes Codeforces API problemset cache and enriches linked CF sheets."""
+    ok, count, msg = await asyncio.to_thread(practice_registry.enrich_from_cf_api, force)
+    return {"success": ok, "cached_count": count, "message": msg, "folders": practice_registry.list_linked_folders()}
+
+
+@app.post("/api/problems/{contest_id}/{problem_id}/fetch-statement", response_model=FetchStatementResult)
+async def fetch_external_problem_statement(contest_id: str, problem_id: str) -> FetchStatementResult:
+    """Enriches metadata via CF API and politely attempts to cache problem statement/samples."""
+    if not is_practice_contest_id(contest_id):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only supported for linked practice problems.")
+    try:
+        return await asyncio.to_thread(practice_registry.fetch_problem_statement, contest_id, problem_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+
+
+@app.post("/api/problems/{contest_id}/{problem_id}/reset-workspace", response_model=CodeResponse)
+def reset_user_workspace_code(
+    contest_id: str,
+    problem_id: str,
+    payload: ResetWorkspaceRequest,
+    session_id: Optional[str] = Depends(get_session_id),
+) -> CodeResponse:
+    """Resets the isolated workspace file either to a blank template or original linked file copy."""
+    _, prob = get_contest_and_problem(contest_id, problem_id)
+    shared_dir, workspace_dir, _, _ = get_problem_dirs(contest_id, prob.problem_id, session_id, prob=prob)
+    lang_key = _resolve_supported_lang(payload.lang)
+    target_file = workspace_dir / LANG_FILENAMES[lang_key]
+    prefer_orig = (payload.mode or "blank").lower().strip() == "original"
+    _seed_single_workspace_file(shared_dir, target_file, lang_key, prob=prob, prefer_original=prefer_orig)
+    code_text = target_file.read_text(encoding="utf-8", errors="replace")
+    return CodeResponse(
+        lang=lang_key,
+        code=code_text,
+        file_path=str(target_file.resolve()),
+        last_modified=target_file.stat().st_mtime,
+        is_reference=False,
+    )
 
 
 OBSIDIAN_STATEMENT_CSS = """<style id="obsidian-markdown-v2">
@@ -758,8 +923,8 @@ def get_problem_statement(
     embed: int = Query(default=0),
 ):
     """Serves unified dark Markdown/HTML statement by default, or PDF when format='pdf'."""
-    _, prob = get_contest_and_problem(contest_id, problem_id)
-    problem_dir = WORKSPACES_ROOT / contest_id / problem_id
+    contest, prob = get_contest_and_problem(contest_id, problem_id)
+    problem_dir = _get_shared_problem_dir(contest_id, prob)
     req_fmt = (format or "auto").lower().strip()
     banner_prob = None if embed else prob
 
@@ -809,6 +974,11 @@ def get_problem_statement(
                 headers={"Content-Disposition": "inline; filename=problem.pdf"},
             )
 
+    if prob.is_practice:
+        sample_tests = get_problem_test_cases(problem_dir, suite="sample")
+        overview_html = practice_registry.render_practice_overview_html(contest, prob, sample_tests)
+        return HTMLResponse(content=overview_html)
+
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND,
         detail=f"Statement not found for problem '{problem_id}'."
@@ -835,7 +1005,7 @@ def _solution_priority(file_path: Path, short_name: str, lang: str) -> tuple[int
             rank = 2
         else:
             rank = 3
-    else:
+    elif lang == "java":
         if name_lower == "ref.java":
             rank = 0
         elif name_lower == "main.java":
@@ -846,33 +1016,83 @@ def _solution_priority(file_path: Path, short_name: str, lang: str) -> tuple[int
             rank = 3
         else:
             rank = 4
+    else:
+        if name_lower in ("ref.cpp", "solution.cpp"):
+            rank = 0
+        elif short_lower and stem_lower == short_lower:
+            rank = 1
+        else:
+            rank = 2
     return (rank, natural_sort_key(file_path.name))
+
+
+def _resolve_reference_source(problem_dir: Path, prob: ProblemMeta, ref_path: str) -> Path:
+    """
+    Safely resolves a reference submission path either from a read-only practice file
+    under prob.source_file_map or from problem_dir/submissions/.
+    """
+    clean_ref = ref_path.replace("\\", "/").strip().lstrip("/")
+    if prob.is_practice:
+        target_name = Path(clean_ref).name
+        for orig_str in prob.source_file_map.values():
+            orig_path = Path(orig_str)
+            if orig_path.name == target_name and orig_path.exists() and orig_path.is_file():
+                return orig_path.resolve()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Practice reference file '{ref_path}' not found."
+        )
+
+    submissions_root = (problem_dir / "submissions").resolve()
+    target_file = (submissions_root / clean_ref).resolve()
+
+    if not str(target_file).startswith(str(submissions_root)):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Illegal path traversal attempt in ref_path."
+        )
+
+    if not target_file.exists() or not target_file.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Reference submission '{ref_path}' not found."
+        )
+    return target_file
 
 
 @app.get("/api/problems/{contest_id}/{problem_id}/solutions", response_model=ProblemSolutionsResponse)
 def get_problem_solutions(contest_id: str, problem_id: str) -> ProblemSolutionsResponse:
-    """Returns official accepted Python and Java solutions for Practice Mode inspection."""
+    """Returns official/original accepted Python, Java, and C++ solutions for Practice Mode inspection."""
     _, prob = get_contest_and_problem(contest_id, problem_id)
-    problem_dir = WORKSPACES_ROOT / contest_id / prob.problem_id
+    problem_dir = _get_shared_problem_dir(contest_id, prob)
 
-    candidate_roots = [problem_dir / "submissions" / "accepted", problem_dir / "solutions" / "accepted"]
-    if prob.source_contest_id and prob.source_problem_id:
-        src_dir = WORKSPACES_ROOT / prob.source_contest_id / prob.source_problem_id
-        candidate_roots.extend([src_dir / "submissions" / "accepted", src_dir / "solutions" / "accepted"])
+    by_lang_files: dict[str, dict[str, Path]] = {"python": {}, "java": {}, "cpp": {}}
 
-    by_lang_files: dict[str, dict[str, Path]] = {"python": {}, "java": {}}
-    for acc_dir in candidate_roots:
-        if not acc_dir.exists() or not acc_dir.is_dir():
-            continue
-        for f in acc_dir.iterdir():
-            if not f.is_file() or is_ignored_path(f):
+    if prob.is_practice:
+        for _, orig_str in prob.source_file_map.items():
+            f = Path(orig_str)
+            if f.exists() and f.is_file() and not is_ignored_path(f):
+                lang_key = EXTENSION_TO_LANG.get(f.suffix.lower())
+                if lang_key and f.name not in by_lang_files[lang_key]:
+                    by_lang_files[lang_key][f.name] = f
+    else:
+        candidate_roots = [problem_dir / "submissions" / "accepted", problem_dir / "solutions" / "accepted"]
+        if prob.source_contest_id and prob.source_problem_id:
+            src_dir = WORKSPACES_ROOT / prob.source_contest_id / prob.source_problem_id
+            candidate_roots.extend([src_dir / "submissions" / "accepted", src_dir / "solutions" / "accepted"])
+
+        for acc_dir in candidate_roots:
+            if not acc_dir.exists() or not acc_dir.is_dir():
                 continue
-            lang_key = EXTENSION_TO_LANG.get(f.suffix.lower())
-            if lang_key and f.name not in by_lang_files[lang_key]:
-                by_lang_files[lang_key][f.name] = f
+            for f in acc_dir.iterdir():
+                if not f.is_file() or is_ignored_path(f):
+                    continue
+                lang_key = EXTENSION_TO_LANG.get(f.suffix.lower())
+                if lang_key and f.name not in by_lang_files[lang_key]:
+                    by_lang_files[lang_key][f.name] = f
 
-    grouped: dict[str, list[OfficialSolutionItem]] = {"python": [], "java": []}
-    for lang_key in ("python", "java"):
+    grouped: dict[str, list[OfficialSolutionItem]] = {"python": [], "java": [], "cpp": []}
+    for lang_key in ("python", "java", "cpp"):
         files = sorted(by_lang_files[lang_key].values(), key=lambda p: _solution_priority(p, prob.short_name, lang_key))
         for idx, sol_file in enumerate(files):
             grouped[lang_key].append(
@@ -890,6 +1110,7 @@ def get_problem_solutions(contest_id: str, problem_id: str) -> ProblemSolutionsR
         problem_id=prob.problem_id,
         python=grouped["python"],
         java=grouped["java"],
+        cpp=grouped["cpp"],
     )
 
 
@@ -902,34 +1123,19 @@ def get_problem_code(
     session_id: Optional[str] = Depends(get_session_id),
 ) -> CodeResponse:
     """
-    Reads code from either the user's isolated workspace (solution.py, Main.java)
-    or an included reference submission under submissions/.
+    Reads code from either the user's isolated workspace (solution.py, Main.java, solution.cpp)
+    or an included read-only reference / practice original file.
     """
     _, prob = get_contest_and_problem(contest_id, problem_id)
-    problem_dir, workspace_dir, _, _ = get_problem_dirs(contest_id, prob.problem_id, session_id)
+    problem_dir, workspace_dir, _, _ = get_problem_dirs(contest_id, prob.problem_id, session_id, prob=prob)
 
     if ref_path:
-        clean_ref = ref_path.replace("\\", "/").strip().lstrip("/")
-        submissions_root = (problem_dir / "submissions").resolve()
-        target_file = (submissions_root / clean_ref).resolve()
-
-        if not str(target_file).startswith(str(submissions_root)):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Illegal path traversal attempt in ref_path."
-            )
-
-        if not target_file.exists() or not target_file.is_file():
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Reference submission '{ref_path}' not found."
-            )
-
+        target_file = _resolve_reference_source(problem_dir, prob, ref_path)
         ext = target_file.suffix.lower()
         if ext not in EXTENSION_TO_LANG:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Unsupported reference submission extension '{ext}'. Only Python and Java are supported.",
+                detail=f"Unsupported reference submission extension '{ext}'. Supported: Python, Java, C++.",
             )
         inferred_lang = EXTENSION_TO_LANG[ext]
         code_text = target_file.read_text(encoding="utf-8", errors="replace")
@@ -947,18 +1153,10 @@ def get_problem_code(
         filename = LANG_FILENAMES[lang_key]
         target_file = workspace_dir / filename
 
-        # Treat 0-byte files as un-initialized so the global template is applied.
+        # Treat missing or 0-byte files as un-initialized so template/source is seeded cleanly.
         file_uninitialized = target_file.exists() and target_file.stat().st_size == 0
         if not target_file.exists() or file_uninitialized:
-            prob_tpl = resolve_problem_template(problem_dir, lang_key)
-            global_tpl_name = "python_template.py" if lang_key == "python" else "java_template.java"
-            global_tpl = TEMPLATES_DIR / global_tpl_name
-            if prob_tpl and prob_tpl.exists():
-                shutil.copy2(prob_tpl, target_file)
-            elif global_tpl.exists():
-                shutil.copy2(global_tpl, target_file)
-            else:
-                target_file.write_text("", encoding="utf-8")
+            _seed_single_workspace_file(problem_dir, target_file, lang_key, prob=prob, prefer_original=True)
 
         code_text = target_file.read_text(encoding="utf-8", errors="replace")
         mtime = target_file.stat().st_mtime
@@ -981,7 +1179,7 @@ def update_problem_code(
 ) -> CodeResponse:
     """Writes updated source code directly to the user's isolated workspace file on disk."""
     _, prob = get_contest_and_problem(contest_id, problem_id)
-    _, workspace_dir, _, _ = get_problem_dirs(contest_id, prob.problem_id, session_id)
+    _, workspace_dir, _, _ = get_problem_dirs(contest_id, prob.problem_id, session_id, prob=prob)
 
     lang_key = _resolve_supported_lang(payload.lang)
     filename = LANG_FILENAMES[lang_key]
@@ -1018,7 +1216,7 @@ def open_external_editor(
         )
 
     _, prob = get_contest_and_problem(contest_id, problem_id)
-    _, workspace_dir, _, _ = get_problem_dirs(contest_id, prob.problem_id, session_id)
+    _, workspace_dir, _, _ = get_problem_dirs(contest_id, prob.problem_id, session_id, prob=prob)
 
     lang_key = _resolve_supported_lang(payload.lang or "python")
     filename = LANG_FILENAMES[lang_key]
@@ -1082,24 +1280,27 @@ async def stream_judge_execution(
         return
 
     problem_dir, workspace_dir, build_dir, custom_dir = get_problem_dirs(
-        contest_id, prob.problem_id, session_id
+        contest_id, prob.problem_id, session_id, prob=prob
     )
 
     judge_lang = (lang or "python").lower().strip()
 
     if ref_submission:
-        clean_ref = ref_submission.replace("\\", "/").strip().lstrip("/")
-        source_path = (problem_dir / "submissions" / clean_ref).resolve()
+        try:
+            source_path = _resolve_reference_source(problem_dir, prob, ref_submission)
+        except HTTPException as exc:
+            yield f"event: compile_error\ndata: {json.dumps({'verdict': 'CE', 'error': exc.detail})}\n\n"
+            return
         ext = source_path.suffix.lower()
         judge_lang = EXTENSION_TO_LANG.get(ext, "")
         if not judge_lang:
-            yield f"event: compile_error\ndata: {json.dumps({'verdict': 'CE', 'error': f'Unsupported reference file extension {ext}. Only Python and Java are supported.'})}\n\n"
+            yield f"event: compile_error\ndata: {json.dumps({'verdict': 'CE', 'error': f'Unsupported reference file extension {ext}. Supported: Python, Java, C++.'})}\n\n"
             return
     else:
         if judge_lang not in LANG_FILENAMES:
-            yield f"event: compile_error\ndata: {json.dumps({'verdict': 'CE', 'error': f'Unsupported language {lang}. Only Python and Java are supported.'})}\n\n"
+            yield f"event: compile_error\ndata: {json.dumps({'verdict': 'CE', 'error': f'Unsupported language {lang}. Supported: Python, Java, C++.'})}\n\n"
             return
-        judge_lang = "python" if judge_lang == "py" else judge_lang
+        judge_lang = _resolve_supported_lang(judge_lang)
         filename = LANG_FILENAMES[judge_lang]
         source_path = workspace_dir / filename
 
@@ -1288,17 +1489,16 @@ async def judge_custom_input(
     """Executes user code or reference submission against custom stdin text."""
     contest, prob = get_contest_and_problem(payload.contest_id, payload.problem_id)
     problem_dir, workspace_dir, build_dir, _ = get_problem_dirs(
-        payload.contest_id, prob.problem_id, session_id
+        payload.contest_id, prob.problem_id, session_id, prob=prob
     )
 
     if payload.ref_submission:
-        clean_ref = payload.ref_submission.replace("\\", "/").strip().lstrip("/")
-        source_path = (problem_dir / "submissions" / clean_ref).resolve()
+        source_path = _resolve_reference_source(problem_dir, prob, payload.ref_submission)
         ext = source_path.suffix.lower()
         if ext not in EXTENSION_TO_LANG:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Unsupported reference file extension '{ext}'. Only Python and Java are supported.",
+                detail=f"Unsupported reference file extension '{ext}'. Supported: Python, Java, C++.",
             )
         judge_lang = EXTENSION_TO_LANG[ext]
     else:
@@ -1353,7 +1553,7 @@ def _get_custom_tests_dir(
     session_id: Optional[str] = None,
 ) -> tuple[Path, ProblemMeta]:
     _, prob = get_contest_and_problem(contest_id, problem_id)
-    _, _, _, custom_dir = get_problem_dirs(contest_id, prob.problem_id, session_id)
+    _, _, _, custom_dir = get_problem_dirs(contest_id, prob.problem_id, session_id, prob=prob)
     return custom_dir, prob
 
 
@@ -1577,7 +1777,7 @@ def list_sample_tests(
 ):
     """Lists canonical sample test cases merged with any active session edits (never secret tests)."""
     _, prob = get_contest_and_problem(contest_id, problem_id)
-    problem_dir = WORKSPACES_ROOT / contest_id / prob.problem_id
+    problem_dir = _get_shared_problem_dir(contest_id, prob)
     overrides_dir = _get_sample_overrides_dir(contest_id, prob.problem_id, session_id)
 
     return [
@@ -1596,7 +1796,7 @@ def update_sample_test(
 ):
     """Saves session-isolated edits for an existing sample test case only."""
     _, prob = get_contest_and_problem(contest_id, problem_id)
-    problem_dir = WORKSPACES_ROOT / contest_id / prob.problem_id
+    problem_dir = _get_shared_problem_dir(contest_id, prob)
     stem, canon_in, canon_ans, desc_file = _resolve_canonical_sample_entry(problem_dir, sample_name)
 
     _, in_trunc = _safe_read_sample_file(canon_in)
@@ -1639,7 +1839,7 @@ def reset_sample_test(
 ):
     """Resets a single edited sample test case back to the original contest file."""
     _, prob = get_contest_and_problem(contest_id, problem_id)
-    problem_dir = WORKSPACES_ROOT / contest_id / prob.problem_id
+    problem_dir = _get_shared_problem_dir(contest_id, prob)
     stem, canon_in, canon_ans, desc_file = _resolve_canonical_sample_entry(problem_dir, sample_name)
     overrides_dir = _get_sample_overrides_dir(contest_id, prob.problem_id, session_id)
 
@@ -1659,7 +1859,7 @@ def reset_all_sample_tests(
 ):
     """Resets all edited sample test cases for this problem back to original contest files."""
     _, prob = get_contest_and_problem(contest_id, problem_id)
-    problem_dir = WORKSPACES_ROOT / contest_id / prob.problem_id
+    problem_dir = _get_shared_problem_dir(contest_id, prob)
     overrides_dir = _get_sample_overrides_dir(contest_id, prob.problem_id, session_id)
 
     for f in overrides_dir.iterdir():
@@ -1881,7 +2081,7 @@ async def run_stress_test(
     _, prob = get_contest_and_problem(contest_id, problem_id)
     sid = session_id if isinstance(session_id, str) else None
     prob_dir, workspace_dir, build_dir, custom_dir = get_problem_dirs(
-        contest_id, prob.problem_id, sid
+        contest_id, prob.problem_id, sid, prob=prob
     )
     cfg = load_config()
 
@@ -1889,9 +2089,9 @@ async def run_stress_test(
     if raw_user_lang not in LANG_FILENAMES:
         return StressTestResult(
             status="error",
-            message=f"Unsupported language '{payload.lang}'. Only Python and Java are supported.",
+            message=f"Unsupported language '{payload.lang}'. Supported: Python, Java, C++.",
         )
-    user_lang = "python" if raw_user_lang == "py" else raw_user_lang
+    user_lang = _resolve_supported_lang(raw_user_lang)
     user_filename = LANG_FILENAMES[user_lang]
     user_source = workspace_dir / user_filename
 
@@ -1923,27 +2123,40 @@ async def run_stress_test(
     if payload.brute_ref:
         clean_ref = payload.brute_ref.replace("\\", "/").strip().lstrip("/")
         stripped_sub = clean_ref[12:] if clean_ref.startswith("submissions/") else clean_ref
-        for cand in [
-            workspace_dir / clean_ref,
-            prob_dir / clean_ref,
-            sub_dir / clean_ref,
-            sub_dir / stripped_sub,
-            prob_dir / stripped_sub,
-        ]:
-            if cand.exists() and cand.is_file():
-                ref_candidates.append(cand)
-                break
+        if prob.is_practice:
+            try:
+                ref_candidates.append(_resolve_reference_source(prob_dir, prob, clean_ref))
+            except HTTPException:
+                pass
+        if not ref_candidates:
+            for cand in [
+                workspace_dir / clean_ref,
+                prob_dir / clean_ref,
+                sub_dir / clean_ref,
+                sub_dir / stripped_sub,
+                prob_dir / stripped_sub,
+            ]:
+                if cand.exists() and cand.is_file():
+                    ref_candidates.append(cand)
+                    break
 
     if not ref_candidates:
         # Check workspace first for custom brute force
         for w_cand in [
             workspace_dir / "brute.py",
+            workspace_dir / "brute.cpp",
             workspace_dir / "Brute.java",
             workspace_dir / "solution_brute.py",
             workspace_dir / "ref.py",
         ]:
             if w_cand.exists() and w_cand.is_file():
                 ref_candidates.append(w_cand)
+
+        if prob.is_practice:
+            for orig_str in prob.source_file_map.values():
+                op = Path(orig_str)
+                if op.exists() and op.is_file():
+                    ref_candidates.append(op)
 
         # Collect all viable reference files under submissions/ (or solutions/ fallback)
         sub_files: list[tuple[bool, int, int, Path]] = []

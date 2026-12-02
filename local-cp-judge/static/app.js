@@ -88,7 +88,9 @@ const state = {
   leftTab: "description",
   solutionsCache: {},
   solutionViewLang: "python",
-  solutionSelectedVariant: { python: 0, java: 0 },
+  solutionSelectedVariant: { python: 0, java: 0, cpp: 0 },
+  checklistFilter: "all",
+  checklistSearch: "",
   submissionHistoryMap: {},
   activeSubmissionId: null,
   activeSubmissionEntry: null,
@@ -126,6 +128,7 @@ const elements = {
   mobilePaneSwitcher: document.getElementById("mobile-pane-switcher"),
   btnUpload: document.getElementById("btn-upload"),
   uploadInput: document.getElementById("upload-input"),
+  btnPracticeFolders: document.getElementById("btn-practice-folders"),
   btnToolchainStatus: document.getElementById("btn-toolchain-status"),
   toolchainSummaryText: document.getElementById("toolchain-summary-text"),
 
@@ -163,7 +166,19 @@ const elements = {
   checklistContestsSummary: document.getElementById("checklist-contests-summary"),
   checklistProblemsSummary: document.getElementById("checklist-problems-summary"),
   checklistOverallFill: document.getElementById("checklist-overall-fill"),
+  checklistSearchInput: document.getElementById("checklist-search-input"),
   contestChecklistGrid: document.getElementById("contest-checklist-grid"),
+
+  // Linked CP Practice Folders Modal
+  practiceFoldersModal: document.getElementById("practice-folders-modal"),
+  btnClosePracticeModal: document.getElementById("btn-close-practice-modal"),
+  btnClosePracticeDone: document.getElementById("btn-close-practice-done"),
+  practiceFolderInput: document.getElementById("practice-folder-input"),
+  btnLinkPracticeFolder: document.getElementById("btn-link-practice-folder"),
+  btnRescanPracticeFolders: document.getElementById("btn-rescan-practice-folders"),
+  btnEnrichCfMetadata: document.getElementById("btn-enrich-cf-metadata"),
+  practiceModalStatus: document.getElementById("practice-modal-status"),
+  practiceFoldersList: document.getElementById("practice-folders-list"),
 
   // Left Column (Statement, Submissions & Official Solution)
   panePdf: document.getElementById("pane-pdf"),
@@ -181,6 +196,7 @@ const elements = {
   solutionContentWrap: document.getElementById("solution-content-wrap"),
   btnSolLangPython: document.getElementById("btn-sol-lang-python"),
   btnSolLangJava: document.getElementById("btn-sol-lang-java"),
+  btnSolLangCpp: document.getElementById("btn-sol-lang-cpp"),
   solVariantSelect: document.getElementById("sol-variant-select"),
   btnLoadOfficialSolution: document.getElementById("btn-load-official-solution"),
   btnCopyOfficialSolution: document.getElementById("btn-copy-official-solution"),
@@ -256,6 +272,8 @@ const elements = {
   btnOpenVscode: document.getElementById("btn-open-vscode"),
   btnOpenExplorer: document.getElementById("btn-open-explorer"),
   btnSaveCode: document.getElementById("btn-save-code"),
+  btnResetBlank: document.getElementById("btn-reset-blank"),
+  btnRestoreOriginal: document.getElementById("btn-restore-original"),
 
   // Zoom Controls
   btnZoomIn: document.getElementById("btn-zoom-in"),
@@ -434,10 +452,24 @@ function getEditorCode() {
   return elements.editorFallback.value;
 }
 
+function normalizeSupportedLang(lang) {
+  const key = (lang || "python").toLowerCase().trim();
+  if (key === "java") return "java";
+  if (key === "cpp" || key === "c++") return "cpp";
+  return "python";
+}
+
+function toMonacoLang(lang) {
+  const norm = normalizeSupportedLang(lang);
+  if (norm === "cpp") return "cpp";
+  if (norm === "java") return "java";
+  return "python";
+}
+
 function setEditorCode(code, lang = state.activeLang) {
   if (state.monacoEditor) {
     state.monacoEditor.setValue(code || "");
-    const monacoLang = lang === "python" ? "python" : "java";
+    const monacoLang = toMonacoLang(lang);
     const model = state.monacoEditor.getModel();
     if (model && window.monaco) {
       window.monaco.editor.setModelLanguage(model, monacoLang);
@@ -571,6 +603,12 @@ function updateStatementViewer() {
     elements.btnTogglePdf.title = isPdfMode
       ? "Switch back to unified Dark Markdown statement"
       : "View original contest PDF";
+  }
+
+  if (elements.btnOpenPdfExt) {
+    elements.btnOpenPdfExt.title = (problem.is_practice && problem.external_url)
+      ? "Open Problem on External Judge (New Tab)"
+      : "Open Statement in New Tab";
   }
 
   elements.pdfViewer.src = getActiveStatementUrl(state.activeContestId, state.activeProblemId, { embedded: true });
@@ -1091,7 +1129,8 @@ function openContestChecklistModal() {
 function renderContestChecklistModal() {
   if (!elements.contestChecklistGrid) return;
   const contests = Array.isArray(state.contests) ? state.contests : [];
-  const mainContests = contests.filter((c) => c.contest_id !== "mock-quiz");
+  const mainContests = contests.filter((c) => c.contest_id !== "mock-quiz" && !c.is_practice);
+  const practiceSheets = contests.filter((c) => c.is_practice);
 
   let completedContests = 0;
   let totalMainProblems = 0;
@@ -1104,19 +1143,46 @@ function renderContestChecklistModal() {
     if (st.isCompleted) completedContests++;
   });
 
+  let checkedPracticeProblems = 0;
+  let totalPracticeProblems = 0;
+  practiceSheets.forEach((c) => {
+    const st = getContestChecklistStats(c);
+    totalPracticeProblems += st.total;
+    checkedPracticeProblems += st.checked;
+  });
+
   if (elements.checklistContestsSummary) {
     elements.checklistContestsSummary.textContent = `${completedContests} / ${mainContests.length} Contests Completed`;
   }
   if (elements.checklistProblemsSummary) {
-    elements.checklistProblemsSummary.textContent = `${checkedMainProblems} / ${totalMainProblems} Contest Questions Checked`;
+    elements.checklistProblemsSummary.textContent = practiceSheets.length > 0
+      ? `${checkedMainProblems} / ${totalMainProblems} Contest Questions Checked • ${checkedPracticeProblems} / ${totalPracticeProblems} Practice Sheet Problems`
+      : `${checkedMainProblems} / ${totalMainProblems} Contest Questions Checked`;
   }
   if (elements.checklistOverallFill) {
     const pct = totalMainProblems > 0 ? Math.round((checkedMainProblems / totalMainProblems) * 100) : 0;
     elements.checklistOverallFill.style.width = `${pct}%`;
   }
 
+  const filterMode = state.checklistFilter || "all";
+  const query = (state.checklistSearch || "").trim().toLowerCase();
+
   elements.contestChecklistGrid.innerHTML = "";
   contests.forEach((contest) => {
+    if (filterMode === "contests" && contest.is_practice) return;
+    if (filterMode === "practice" && !contest.is_practice) return;
+
+    const allProblems = contest.problems || [];
+    const matchingProblems = query
+      ? allProblems.filter((p) => {
+          const sheetHit = (contest.title || "").toLowerCase().includes(query);
+          const pHit = (p.short_name || "").toLowerCase().includes(query) || (p.name || "").toLowerCase().includes(query);
+          return sheetHit || pHit;
+        })
+      : allProblems;
+
+    if (query && matchingProblems.length === 0) return;
+
     const stats = getContestChecklistStats(contest);
     const statuses = getStoredStatusesForContest(contest.contest_id);
     const isActiveContest = contest.contest_id === state.activeContestId;
@@ -1125,6 +1191,7 @@ function renderContestChecklistModal() {
     card.className = `checklist-contest-card${stats.isCompleted ? " is-completed" : ""}${isActiveContest ? " is-active-contest" : ""}`;
     const pct = stats.total > 0 ? Math.round((stats.checked / stats.total) * 100) : 0;
     const pillLabel = stats.isCompleted ? `Completed ${stats.checked}/${stats.total}` : `${stats.checked}/${stats.total}`;
+    const largeSheetClass = matchingProblems.length > 8 ? " is-large-sheet" : "";
 
     card.innerHTML = `
       <div class="checklist-card-header">
@@ -1137,7 +1204,7 @@ function renderContestChecklistModal() {
       <div class="checklist-card-bar">
         <div class="checklist-card-bar-fill" style="width: ${pct}%;"></div>
       </div>
-      <div class="checklist-q-list"></div>
+      <div class="checklist-q-list checklist-questions-list${largeSheetClass}"></div>
     `;
 
     card.querySelector(".checklist-card-title").addEventListener("click", async () => {
@@ -1148,7 +1215,7 @@ function renderContestChecklistModal() {
     });
 
     const qListEl = card.querySelector(".checklist-q-list");
-    (contest.problems || []).forEach((prob) => {
+    matchingProblems.forEach((prob) => {
       const checked = isProblemCheckedInChecklist(contest.contest_id, prob.problem_id);
       const stat = statuses[prob.problem_id];
       let statusChip = `<span class="checklist-q-status status-todo">Todo</span>`;
@@ -1333,7 +1400,7 @@ let _solutionColorizeSeq = 0;
 
 function getCurrentOfficialSolutionItem(payload) {
   if (!payload) return null;
-  const lang = state.solutionViewLang === "java" ? "java" : "python";
+  const lang = normalizeSupportedLang(state.solutionViewLang);
   const items = Array.isArray(payload[lang]) ? payload[lang] : [];
   if (items.length === 0) return null;
   const idx = Number(state.solutionSelectedVariant[lang] || 0);
@@ -1353,31 +1420,37 @@ function renderOfficialSolutionPanel(payload) {
 
   const pyList = (payload && Array.isArray(payload.python)) ? payload.python : [];
   const javaList = (payload && Array.isArray(payload.java)) ? payload.java : [];
-  if (pyList.length === 0 && javaList.length === 0) {
+  const cppList = (payload && Array.isArray(payload.cpp)) ? payload.cpp : [];
+  const listsByLang = { python: pyList, java: javaList, cpp: cppList };
+
+  if (pyList.length === 0 && javaList.length === 0 && cppList.length === 0) {
     elements.solutionEmptyState.style.display = "flex";
     elements.solutionContentWrap.style.display = "none";
     if (elements.solutionEmptyMsg) {
-      elements.solutionEmptyMsg.textContent = "No official solution available for this problem.";
+      elements.solutionEmptyMsg.textContent = "No official or source solution available for this problem.";
     }
     refreshIcons();
     return;
   }
 
-  let lang = state.solutionViewLang === "java" ? "java" : "python";
-  if (lang === "python" && pyList.length === 0 && javaList.length > 0) lang = "java";
-  if (lang === "java" && javaList.length === 0 && pyList.length > 0) lang = "python";
+  let lang = normalizeSupportedLang(state.solutionViewLang);
+  if (listsByLang[lang].length === 0) {
+    lang = ["python", "cpp", "java"].find((k) => listsByLang[k].length > 0) || "python";
+  }
   state.solutionViewLang = lang;
 
-  if (elements.btnSolLangPython) {
-    elements.btnSolLangPython.classList.toggle("active", lang === "python");
-    elements.btnSolLangPython.disabled = pyList.length === 0;
-  }
-  if (elements.btnSolLangJava) {
-    elements.btnSolLangJava.classList.toggle("active", lang === "java");
-    elements.btnSolLangJava.disabled = javaList.length === 0;
-  }
+  const btnMap = {
+    python: elements.btnSolLangPython,
+    java: elements.btnSolLangJava,
+    cpp: elements.btnSolLangCpp,
+  };
+  Object.entries(btnMap).forEach(([k, btn]) => {
+    if (!btn) return;
+    btn.classList.toggle("active", lang === k);
+    btn.disabled = listsByLang[k].length === 0;
+  });
 
-  const items = lang === "java" ? javaList : pyList;
+  const items = listsByLang[lang];
   let selIdx = Number(state.solutionSelectedVariant[lang] || 0);
   if (selIdx < 0 || selIdx >= items.length) selIdx = 0;
   state.solutionSelectedVariant[lang] = selIdx;
@@ -1399,7 +1472,9 @@ function renderOfficialSolutionPanel(payload) {
   elements.solutionContentWrap.style.display = "flex";
 
   if (elements.solutionFileMeta) {
-    elements.solutionFileMeta.textContent = `submissions/${activeItem.ref_path}`;
+    elements.solutionFileMeta.textContent = (state.activeProblem && state.activeProblem.is_practice)
+      ? `original/${activeItem.filename}`
+      : `submissions/${activeItem.ref_path}`;
   }
 
   const codeText = activeItem.code || "";
@@ -1407,7 +1482,7 @@ function renderOfficialSolutionPanel(payload) {
     elements.solutionCodePre.textContent = codeText;
     if (window.monaco && window.monaco.editor && typeof window.monaco.editor.colorize === "function") {
       const seq = ++_solutionColorizeSeq;
-      const monacoLang = lang === "java" ? "java" : "python";
+      const monacoLang = toMonacoLang(lang);
       window.monaco.editor.colorize(codeText, monacoLang, { tabSize: 4 }).then((coloredHtml) => {
         if (seq !== _solutionColorizeSeq || !elements.solutionCodePre) return;
         elements.solutionCodePre.innerHTML = coloredHtml;
@@ -1427,7 +1502,7 @@ async function loadAndRenderOfficialSolution() {
 
   if (elements.solutionContentWrap) elements.solutionContentWrap.style.display = "none";
   if (elements.solutionEmptyState) elements.solutionEmptyState.style.display = "flex";
-  if (elements.solutionEmptyMsg) elements.solutionEmptyMsg.textContent = "Loading official Python & Java solutions...";
+  if (elements.solutionEmptyMsg) elements.solutionEmptyMsg.textContent = "Loading solutions...";
 
   try {
     const res = await fetch(`/api/problems/${state.activeContestId}/${state.activeProblemId}/solutions`);
@@ -1439,7 +1514,7 @@ async function loadAndRenderOfficialSolution() {
     }
   } catch (err) {
     if (elements.solutionEmptyState) elements.solutionEmptyState.style.display = "flex";
-    if (elements.solutionEmptyMsg) elements.solutionEmptyMsg.textContent = "Could not load official solutions for this problem.";
+    if (elements.solutionEmptyMsg) elements.solutionEmptyMsg.textContent = "Could not load solutions for this problem.";
   }
 }
 
@@ -2364,6 +2439,7 @@ function renderToolchainsModal(data) {
   container.innerHTML = "";
 
   const items = [
+    { label: "C++ Compiler (g++)", key: "cpp" },
     { label: "Python Interpreter", key: "python" },
     { label: "Java Compiler (javac)", key: "java" },
     { label: "Java Runtime (java)", key: "java_runtime" },
@@ -2386,7 +2462,7 @@ function renderToolchainsModal(data) {
   });
 }
 
-async function loadContestsList() {
+async function loadContestsList(preferredContestId = null) {
   try {
     const res = await fetch("/api/contests");
     if (!res.ok) throw new Error("Failed to load contests list");
@@ -2399,16 +2475,50 @@ async function loadContestsList() {
       return;
     }
 
-    contests.forEach((c) => {
-      const opt = document.createElement("option");
-      opt.value = c.contest_id;
-      opt.textContent = c.title;
-      elements.contestSelect.appendChild(opt);
-    });
+    const regularContests = contests.filter((c) => !c.is_practice);
+    const practiceSheets = contests.filter((c) => c.is_practice);
 
-    const targetContestId = state.activeContestId || contests[0].contest_id;
+    if (regularContests.length > 0) {
+      const groupContests = document.createElement("optgroup");
+      groupContests.label = "Contests & Mock Quiz";
+      regularContests.forEach((c) => {
+        const opt = document.createElement("option");
+        opt.value = c.contest_id;
+        opt.textContent = c.title;
+        groupContests.appendChild(opt);
+      });
+      elements.contestSelect.appendChild(groupContests);
+    }
+
+    if (practiceSheets.length > 0) {
+      // Group sheets by linked root folder label cleanly
+      const byRoot = new Map();
+      practiceSheets.forEach((s) => {
+        const root = s.practice_root || "CP Practice";
+        if (!byRoot.has(root)) byRoot.set(root, []);
+        byRoot.get(root).push(s);
+      });
+      byRoot.forEach((sheets, rootPath) => {
+        const groupPractice = document.createElement("optgroup");
+        const folderName = rootPath.split(/[\\/]/).filter(Boolean).pop() || rootPath;
+        groupPractice.label = `CP Practice — ${folderName}`;
+        sheets.forEach((s) => {
+          const opt = document.createElement("option");
+          opt.value = s.contest_id;
+          opt.textContent = s.title;
+          groupPractice.appendChild(opt);
+        });
+        elements.contestSelect.appendChild(groupPractice);
+      });
+    }
+
+    const validIds = new Set(contests.map((c) => c.contest_id));
+    const chosenId = (preferredContestId && validIds.has(preferredContestId))
+      ? preferredContestId
+      : ((state.activeContestId && validIds.has(state.activeContestId)) ? state.activeContestId : contests[0].contest_id);
+
     hydrateChecklistFromExistingProgress();
-    await selectContest(targetContestId);
+    await selectContest(chosenId);
     updateContestChecklistUI();
   } catch (err) {
     elements.contestSelect.innerHTML = "<option value=''>Error loading contests</option>";
@@ -2526,6 +2636,14 @@ async function selectProblem(problemId) {
   updateDescriptionOriginHeader(problem);
   updateStatementViewer();
 
+  // For linked practice problems, auto-select the language of the original source file (cpp / python / java)
+  if (problem.is_practice && problem.default_lang) {
+    const prefLang = normalizeSupportedLang(problem.default_lang);
+    state.activeLang = prefLang;
+    if (elements.langSelect) elements.langSelect.value = prefLang;
+  }
+  updateRestoreOriginalButton();
+
   // Populate reference submissions selector
   populateReferenceSelector(problem.reference_submissions);
   populateStressRefSelector(problem.reference_submissions);
@@ -2542,8 +2660,8 @@ async function selectProblem(problemId) {
 
   // Default Left Panel to Problem Description when switching problems, sync solution state & refresh Submissions count
   state.activeSubmissionId = null;
-  state.solutionViewLang = state.activeLang === "java" ? "java" : "python";
-  state.solutionSelectedVariant = { python: 0, java: 0 };
+  state.solutionViewLang = normalizeSupportedLang(state.activeLang);
+  state.solutionSelectedVariant = { python: 0, java: 0, cpp: 0 };
   setLeftTab("description");
   applyContestModeVisibility();
   updateLeftSubmissionsBadge();
@@ -2975,9 +3093,10 @@ function renderLeetCodeResult(summary) {
     elements.lcMemoryVal.textContent = `${Number(summary.max_memory_mb || 0).toFixed(1)} MB`;
   }
 
-  // Update problem solved / wrong attempt status (only Submit / suite='all' marks AC)
+  // Update problem solved / wrong attempt status (only Submit / suite='all' with >=1 test marks AC)
   let contestCompletionInfo = null;
-  if (state.activeProblemId) {
+  const hasAnyTests = Number(summary.total || 0) > 0;
+  if (state.activeProblemId && hasAnyTests) {
     const isSubmissionRun = (summary.suite || state.lastJudgeSuite) === "all";
     if (summary.overall_verdict === "AC" && isSubmissionRun) {
       state.problemStatuses[state.activeProblemId] = { verdict: "AC", timestamp: Date.now() };
@@ -2998,7 +3117,15 @@ function renderLeetCodeResult(summary) {
   // Prominent visual banner card
   if (elements.lcVerdictBannerCard) {
     elements.lcVerdictBannerCard.style.display = "flex";
-    if (summary.overall_verdict === "AC") {
+    if (!hasAnyTests) {
+      elements.lcVerdictBannerCard.className = "lc-verdict-banner-card banner-failed";
+      if (elements.lcBannerIcon) elements.lcBannerIcon.setAttribute("data-lucide", "alert-triangle");
+      if (elements.lcBannerTitle) elements.lcBannerTitle.textContent = "No Test Cases Found (0 Tests Executed)";
+      if (elements.lcBannerSubtitle) {
+        elements.lcBannerSubtitle.textContent = "This problem has no .cph sample tests yet. Add a Custom Test or open Sample Cases.";
+      }
+      if (elements.btnBannerChecklist) elements.btnBannerChecklist.style.display = "none";
+    } else if (summary.overall_verdict === "AC") {
       const isContestComplete = Boolean(
         (summary.suite || state.lastJudgeSuite) === "all" &&
         contestCompletionInfo &&
@@ -3835,6 +3962,178 @@ async function generateNewMockQuiz() {
   }
 }
 
+function updateRestoreOriginalButton() {
+  if (!elements.btnRestoreOriginal) return;
+  const prob = state.activeProblem;
+  const langKey = normalizeSupportedLang(state.activeLang);
+  const hasOriginal = Boolean(prob && prob.is_practice && prob.source_file_map && prob.source_file_map[langKey]);
+  elements.btnRestoreOriginal.style.display = hasOriginal ? "inline-flex" : "none";
+}
+
+async function resetWorkspaceCode(mode = "blank") {
+  if (!state.activeContestId || !state.activeProblemId) return;
+  const isOriginal = mode === "original";
+  const promptText = isOriginal
+    ? "Restore your editable workspace copy from the original file in your practice folder?"
+    : "Reset the active editor file to a clean blank starter template?";
+  if (!confirm(promptText)) return;
+
+  try {
+    const res = await fetch(`/api/problems/${state.activeContestId}/${state.activeProblemId}/reset-workspace`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lang: state.activeLang, mode }),
+    });
+    if (!res.ok) throw new Error("Failed to reset workspace file");
+    const data = await res.json();
+    state.activeRefPath = null;
+    if (elements.refSubmissionSelect) elements.refSubmissionSelect.value = "";
+    state.isReferenceMode = false;
+    setEditorCode(data.code, data.lang);
+    state.lastModified = data.last_modified;
+    if (elements.saveIndicator) {
+      elements.saveIndicator.textContent = isOriginal ? "Restored Copy!" : "Template Reset!";
+      setTimeout(() => setDirty(false), 1800);
+    }
+  } catch (err) {
+    alert(`Reset failed: ${err.message}`);
+  }
+}
+
+function setPracticeModalStatus(msg, isError = false) {
+  if (!elements.practiceModalStatus) return;
+  if (!msg) {
+    elements.practiceModalStatus.style.display = "none";
+    elements.practiceModalStatus.textContent = "";
+    return;
+  }
+  elements.practiceModalStatus.style.display = "block";
+  elements.practiceModalStatus.textContent = msg;
+  elements.practiceModalStatus.style.borderColor = isError ? "rgba(239, 68, 68, 0.35)" : "rgba(59, 130, 246, 0.3)";
+  elements.practiceModalStatus.style.backgroundColor = isError ? "rgba(239, 68, 68, 0.1)" : "rgba(59, 130, 246, 0.1)";
+  elements.practiceModalStatus.style.color = isError ? "#FCA5A5" : "#93C5FD";
+}
+
+function renderPracticeFoldersList(folders) {
+  if (!elements.practiceFoldersList) return;
+  elements.practiceFoldersList.innerHTML = "";
+  if (!Array.isArray(folders) || folders.length === 0) {
+    elements.practiceFoldersList.innerHTML = `<div class="custom-tests-empty">No linked CP practice folders yet. Enter a folder path above (e.g. E:\\CP Practice).</div>`;
+    return;
+  }
+
+  folders.forEach((f) => {
+    const card = document.createElement("div");
+    card.className = "practice-folder-card";
+    const statusText = f.exists ? `${f.sheet_count} sheets • ${f.problem_count} problems` : "Folder missing on disk";
+    card.innerHTML = `
+      <div class="practice-folder-meta">
+        <div class="practice-folder-title-row">
+          <span class="practice-folder-label">${escapeHtml(f.label)}</span>
+          <span class="practice-folder-counts">${escapeHtml(statusText)}</span>
+        </div>
+        <div class="practice-folder-path" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</div>
+      </div>
+      <button type="button" class="btn btn-xs btn-outline-subtle btn-unlink-folder" title="Unlink folder (never deletes files on disk)">Unlink</button>
+    `;
+    card.querySelector(".btn-unlink-folder").addEventListener("click", async () => {
+      if (!confirm(`Unlink "${f.path}" from Local CP Judge? (Your files on disk will NOT be touched.)`)) return;
+      try {
+        const res = await fetch(`/api/practice/folders?path=${encodeURIComponent(f.path)}`, { method: "DELETE" });
+        if (!res.ok) throw new Error("Failed to unlink folder");
+        const data = await res.json();
+        renderPracticeFoldersList(data.folders || []);
+        setPracticeModalStatus(`Unlinked ${f.path}`);
+        await loadContestsList();
+      } catch (err) {
+        setPracticeModalStatus(err.message, true);
+      }
+    });
+    elements.practiceFoldersList.appendChild(card);
+  });
+  refreshIcons();
+}
+
+async function openPracticeFoldersModal() {
+  if (!elements.practiceFoldersModal) return;
+  setPracticeModalStatus("");
+  elements.practiceFoldersModal.style.display = "flex";
+  try {
+    const res = await fetch("/api/practice/folders");
+    if (res.ok) {
+      renderPracticeFoldersList(await res.json());
+    }
+  } catch (err) {
+    setPracticeModalStatus("Failed to load linked folders.", true);
+  }
+  refreshIcons();
+}
+
+async function linkPracticeFolderFromInput() {
+  if (!elements.practiceFolderInput || !elements.btnLinkPracticeFolder) return;
+  const folderPath = elements.practiceFolderInput.value.trim();
+  if (!folderPath) return;
+  elements.btnLinkPracticeFolder.disabled = true;
+  setPracticeModalStatus("Scanning folder...");
+  try {
+    const res = await fetch("/api/practice/folders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: folderPath }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || "Failed to link folder");
+    }
+    const item = await res.json();
+    const listRes = await fetch("/api/practice/folders");
+    if (listRes.ok) renderPracticeFoldersList(await listRes.json());
+    setPracticeModalStatus(`Linked "${item.label}": ${item.sheet_count} sheets, ${item.problem_count} problems.`);
+    await loadContestsList();
+  } catch (err) {
+    setPracticeModalStatus(err.message, true);
+  } finally {
+    elements.btnLinkPracticeFolder.disabled = false;
+  }
+}
+
+async function rescanPracticeFolders() {
+  if (!elements.btnRescanPracticeFolders) return;
+  elements.btnRescanPracticeFolders.disabled = true;
+  setPracticeModalStatus("Rescanning all linked practice directories...");
+  try {
+    const res = await fetch("/api/practice/folders/rescan", { method: "POST" });
+    if (!res.ok) throw new Error("Rescan failed");
+    const folders = await res.json();
+    renderPracticeFoldersList(folders);
+    await loadContestsList(state.activeContestId);
+    setPracticeModalStatus("Rescan complete! New files & .cph sample tests updated.");
+  } catch (err) {
+    setPracticeModalStatus(err.message, true);
+  } finally {
+    elements.btnRescanPracticeFolders.disabled = false;
+  }
+}
+
+async function enrichPracticeCfMetadata() {
+  if (!elements.btnEnrichCfMetadata) return;
+  elements.btnEnrichCfMetadata.disabled = true;
+  setPracticeModalStatus("Fetching Codeforces API problemset titles, ratings & tags...");
+  try {
+    const res = await fetch("/api/practice/enrich-cf?force=true", { method: "POST" });
+    const data = await res.json();
+    if (data.folders) renderPracticeFoldersList(data.folders);
+    setPracticeModalStatus(data.message || "Codeforces sync completed.", !data.success);
+    if (data.success) {
+      await loadContestsList(state.activeContestId);
+    }
+  } catch (err) {
+    setPracticeModalStatus(`Sync error: ${err.message}`, true);
+  } finally {
+    elements.btnEnrichCfMetadata.disabled = false;
+  }
+}
+
 // =====================================================================
 // Event Listeners & Initialization
 // =====================================================================
@@ -3871,6 +4170,65 @@ function initEventListeners() {
       elements.contestChecklistModal.style.display = "none";
     });
   }
+  document.querySelectorAll(".checklist-filter-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.checklistFilter = btn.dataset.checklistFilter || "all";
+      document.querySelectorAll(".checklist-filter-btn").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+      renderContestChecklistModal();
+    });
+  });
+  if (elements.checklistSearchInput) {
+    elements.checklistSearchInput.addEventListener("input", (e) => {
+      state.checklistSearch = e.target.value || "";
+      renderContestChecklistModal();
+    });
+  }
+
+  // Linked CP Practice Folders Modal
+  if (elements.btnPracticeFolders) {
+    elements.btnPracticeFolders.addEventListener("click", openPracticeFoldersModal);
+  }
+  if (elements.btnClosePracticeModal && elements.practiceFoldersModal) {
+    elements.btnClosePracticeModal.addEventListener("click", () => {
+      elements.practiceFoldersModal.style.display = "none";
+    });
+    elements.practiceFoldersModal.addEventListener("click", (e) => {
+      if (e.target === elements.practiceFoldersModal) {
+        elements.practiceFoldersModal.style.display = "none";
+      }
+    });
+  }
+  if (elements.btnClosePracticeDone && elements.practiceFoldersModal) {
+    elements.btnClosePracticeDone.addEventListener("click", () => {
+      elements.practiceFoldersModal.style.display = "none";
+    });
+  }
+  if (elements.btnLinkPracticeFolder) {
+    elements.btnLinkPracticeFolder.addEventListener("click", linkPracticeFolderFromInput);
+  }
+  if (elements.practiceFolderInput) {
+    elements.practiceFolderInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") linkPracticeFolderFromInput();
+    });
+  }
+  if (elements.btnRescanPracticeFolders) {
+    elements.btnRescanPracticeFolders.addEventListener("click", rescanPracticeFolders);
+  }
+  if (elements.btnEnrichCfMetadata) {
+    elements.btnEnrichCfMetadata.addEventListener("click", enrichPracticeCfMetadata);
+  }
+
+  // Listen for iframe postMessage when Codeforces metadata is synced inline
+  window.addEventListener("message", async (evt) => {
+    if (evt && evt.data && evt.data.type === "practice_problem_updated") {
+      await loadContestsList(state.activeContestId);
+      if (evt.data.problemId) {
+        await selectProblem(evt.data.problemId);
+      }
+    }
+  });
 
   // Archive Upload
   elements.btnUpload.addEventListener("click", () => {
@@ -3884,8 +4242,12 @@ function initEventListeners() {
     }
   });
 
-  // Open Statement external
+  // Open Statement external (opens Codeforces/CSES problem URL for practice problems when available)
   elements.btnOpenPdfExt.addEventListener("click", () => {
+    if (state.activeProblem && state.activeProblem.is_practice && state.activeProblem.external_url) {
+      window.open(state.activeProblem.external_url, "_blank", "noopener");
+      return;
+    }
     if (state.activeContestId && state.activeProblemId) {
       window.open(getActiveStatementUrl(), "_blank");
     }
@@ -3927,6 +4289,7 @@ function initEventListeners() {
       let lang = state.activeLang;
       if ([".py"].includes(ext)) lang = "python";
       else if ([".java"].includes(ext)) lang = "java";
+      else if ([".cpp", ".cc", ".cxx"].includes(ext)) lang = "cpp";
 
       const reader = new FileReader();
       reader.onload = async (evt) => {
@@ -4002,11 +4365,19 @@ function initEventListeners() {
   // Programming Language Dropdown
   if (elements.langSelect) {
     elements.langSelect.addEventListener("change", async (e) => {
-      state.activeLang = e.target.value;
+      state.activeLang = normalizeSupportedLang(e.target.value);
       state.activeRefPath = null;
       elements.refSubmissionSelect.value = "";
+      updateRestoreOriginalButton();
       await loadActiveCode(true);
     });
+  }
+
+  if (elements.btnResetBlank) {
+    elements.btnResetBlank.addEventListener("click", () => resetWorkspaceCode("blank"));
+  }
+  if (elements.btnRestoreOriginal) {
+    elements.btnRestoreOriginal.addEventListener("click", () => resetWorkspaceCode("original"));
   }
 
   // Reference Submissions Select
@@ -4140,10 +4511,10 @@ function initEventListeners() {
       await selectContest(p.source_contest_id, p.source_problem_id || null);
     });
   }
-  [elements.btnSolLangPython, elements.btnSolLangJava].forEach((btn) => {
+  [elements.btnSolLangPython, elements.btnSolLangJava, elements.btnSolLangCpp].forEach((btn) => {
     if (!btn) return;
     btn.addEventListener("click", () => {
-      const nextLang = btn.dataset.solLang === "java" ? "java" : "python";
+      const nextLang = normalizeSupportedLang(btn.dataset.solLang);
       state.solutionViewLang = nextLang;
       const cacheKey = `${state.activeContestId}/${state.activeProblemId}`;
       renderOfficialSolutionPanel(state.solutionsCache[cacheKey]);
@@ -4151,7 +4522,7 @@ function initEventListeners() {
   });
   if (elements.solVariantSelect) {
     elements.solVariantSelect.addEventListener("change", (e) => {
-      const lang = state.solutionViewLang === "java" ? "java" : "python";
+      const lang = normalizeSupportedLang(state.solutionViewLang);
       state.solutionSelectedVariant[lang] = Number(e.target.value || 0);
       const cacheKey = `${state.activeContestId}/${state.activeProblemId}`;
       renderOfficialSolutionPanel(state.solutionsCache[cacheKey]);
@@ -4175,7 +4546,8 @@ function initEventListeners() {
       const cacheKey = `${state.activeContestId}/${state.activeProblemId}`;
       const item = getCurrentOfficialSolutionItem(state.solutionsCache[cacheKey]);
       if (!item || !item.code) return;
-      if (!confirm(`Load official ${item.lang === "java" ? "Java" : "Python"} solution (${item.filename}) into your workspace? This will overwrite your current code file.`)) {
+      const langLabel = item.lang === "cpp" ? "C++" : (item.lang === "java" ? "Java" : "Python");
+      if (!confirm(`Load ${langLabel} solution (${item.filename}) into your workspace? This will overwrite your current code file.`)) {
         return;
       }
       if (item.lang !== state.activeLang) {

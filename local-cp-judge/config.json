@@ -1,6 +1,8 @@
 {
   "host": "127.0.0.1",
   "port": 8080,
+  "cpp_cmd": "g++",
+  "cpp_std": "-std=c++20",
   "python_cmd": "python",
   "javac_cmd": "javac",
   "java_cmd": "java",

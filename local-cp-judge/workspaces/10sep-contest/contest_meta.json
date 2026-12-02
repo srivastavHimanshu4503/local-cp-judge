@@ -1,7 +1,10 @@
 {
   "contest_id": "10sep-contest",
   "title": "10Sep Contest",
-  "created_at": "2026-11-25T22:31:50.713287+00:00",
+  "created_at": "2026-12-02T17:59:45.079884+00:00",
+  "is_practice": false,
+  "practice_root": null,
+  "sheet_path": null,
   "problems": [
     {
       "problem_id": "A-rabbit-frog-1",
@@ -18,14 +21,26 @@
       "workspace_dir": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\A-rabbit-frog-1\\workspace",
       "files": {
         "python": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\A-rabbit-frog-1\\workspace\\solution.py",
-        "java": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\A-rabbit-frog-1\\workspace\\Main.java"
+        "java": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\A-rabbit-frog-1\\workspace\\Main.java",
+        "cpp": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\A-rabbit-frog-1\\workspace\\solution.cpp"
       },
       "reference_submissions": {
         "accepted": [
           "Main.java",
           "solution.py"
         ]
-      }
+      },
+      "source_contest_id": null,
+      "source_contest_title": null,
+      "source_problem_id": null,
+      "is_practice": false,
+      "practice_root": null,
+      "source_file_map": {},
+      "default_lang": null,
+      "platform": "domjudge",
+      "external_url": null,
+      "rating": null,
+      "tags": []
     },
     {
       "problem_id": "B-is-subsequence",
@@ -42,14 +57,26 @@
       "workspace_dir": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\B-is-subsequence\\workspace",
       "files": {
         "python": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\B-is-subsequence\\workspace\\solution.py",
-        "java": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\B-is-subsequence\\workspace\\Main.java"
+        "java": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\B-is-subsequence\\workspace\\Main.java",
+        "cpp": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\B-is-subsequence\\workspace\\solution.cpp"
       },
       "reference_submissions": {
         "accepted": [
           "Main.java",
           "solution.py"
         ]
-      }
+      },
+      "source_contest_id": null,
+      "source_contest_title": null,
+      "source_problem_id": null,
+      "is_practice": false,
+      "practice_root": null,
+      "source_file_map": {},
+      "default_lang": null,
+      "platform": "domjudge",
+      "external_url": null,
+      "rating": null,
+      "tags": []
     },
     {
       "problem_id": "C-minimum-path-sum",
@@ -66,14 +93,26 @@
       "workspace_dir": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\C-minimum-path-sum\\workspace",
       "files": {
         "python": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\C-minimum-path-sum\\workspace\\solution.py",
-        "java": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\C-minimum-path-sum\\workspace\\Main.java"
+        "java": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\C-minimum-path-sum\\workspace\\Main.java",
+        "cpp": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\C-minimum-path-sum\\workspace\\solution.cpp"
       },
       "reference_submissions": {
         "accepted": [
           "Main.java",
           "solution.py"
         ]
-      }
+      },
+      "source_contest_id": null,
+      "source_contest_title": null,
+      "source_problem_id": null,
+      "is_practice": false,
+      "practice_root": null,
+      "source_file_map": {},
+      "default_lang": null,
+      "platform": "domjudge",
+      "external_url": null,
+      "rating": null,
+      "tags": []
     },
     {
       "problem_id": "D-vacation",
@@ -90,14 +129,26 @@
       "workspace_dir": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\D-vacation\\workspace",
       "files": {
         "python": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\D-vacation\\workspace\\solution.py",
-        "java": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\D-vacation\\workspace\\Main.java"
+        "java": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\D-vacation\\workspace\\Main.java",
+        "cpp": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\10sep-contest\\D-vacation\\workspace\\solution.cpp"
       },
       "reference_submissions": {
         "accepted": [
           "Main.java",
           "solution.py"
         ]
-      }
+      },
+      "source_contest_id": null,
+      "source_contest_title": null,
+      "source_problem_id": null,
+      "is_practice": false,
+      "practice_root": null,
+      "source_file_map": {},
+      "default_lang": null,
+      "platform": "domjudge",
+      "external_url": null,
+      "rating": null,
+      "tags": []
     }
   ]
 }

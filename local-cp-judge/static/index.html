@@ -113,6 +113,10 @@
         </button>
       </div>
 
+      <button id="btn-practice-folders" class="btn-icon btn-toolchain" title="Linked CP Practice Folders (E:\CP Practice)">
+        <i data-lucide="folder-git-2"></i>
+      </button>
+
       <button id="btn-upload" class="pill-control pill-upload" title="Import DOMjudge / ICPC Contest Archive (.zip)">
         <i data-lucide="upload"></i>
         <span>Upload</span>
@@ -325,6 +329,7 @@
               <div class="solution-lang-pills" role="tablist" aria-label="Solution Language">
                 <button type="button" id="btn-sol-lang-python" class="sol-lang-btn active" data-sol-lang="python">Python 3</button>
                 <button type="button" id="btn-sol-lang-java" class="sol-lang-btn" data-sol-lang="java">Java</button>
+                <button type="button" id="btn-sol-lang-cpp" class="sol-lang-btn" data-sol-lang="cpp">C++</button>
               </div>
               <select id="sol-variant-select" class="select-compact select-sol-variant" title="Select accepted approach"></select>
             </div>
@@ -366,6 +371,7 @@
               <i data-lucide="code-2" class="lang-select-icon"></i>
               <select id="lang-select" class="select-compact select-lang" title="Select Programming Language">
                 <option value="python">Python 3 (solution.py)</option>
+                <option value="cpp">C++ 20 (solution.cpp)</option>
                 <option value="java">Java (Main.java)</option>
               </select>
             </div>
@@ -426,6 +432,12 @@
             <span id="problem-status-pill" class="problem-status-pill status-unsolved">Not Attempted</span>
           </div>
           <div class="path-actions">
+            <button id="btn-restore-original" class="btn-icon btn-tiny" style="display: none;" title="Restore copy of original file from linked practice folder">
+              <i data-lucide="rotate-ccw"></i>
+            </button>
+            <button id="btn-reset-blank" class="btn-icon btn-tiny" title="Reset editor file to blank starter template">
+              <i data-lucide="eraser"></i>
+            </button>
             <div class="zoom-controls" title="Editor Font Size (Ctrl + Mouse Wheel, Ctrl + / -)">
               <button id="btn-zoom-out" class="btn-zoom" title="Zoom Out (Ctrl + -)">
                 <i data-lucide="minus"></i>
@@ -449,7 +461,7 @@
           <textarea id="editor-fallback" class="editor-fallback" spellcheck="false" style="display: none;"></textarea>
           <div id="editor-dropzone" class="editor-dropzone" style="display: none;">
             <i data-lucide="file-code" class="dropzone-icon"></i>
-            <span class="dropzone-text">Drop code file (.py, .java) to load into workspace</span>
+            <span class="dropzone-text">Drop code file (.py, .cpp, .java) to load into workspace</span>
           </div>
         </div>
       </section>
@@ -977,6 +989,14 @@
               <div id="checklist-overall-fill" class="checklist-progress-fill" style="width: 0%;"></div>
             </div>
           </div>
+          <div class="checklist-filter-row">
+            <div class="checklist-filter-pills" role="tablist">
+              <button type="button" class="checklist-filter-btn active" data-checklist-filter="all">All</button>
+              <button type="button" class="checklist-filter-btn" data-checklist-filter="contests">Contests</button>
+              <button type="button" class="checklist-filter-btn" data-checklist-filter="practice">Practice Sheets</button>
+            </div>
+            <input type="text" id="checklist-search-input" class="checklist-search-input" placeholder="Search sheet or problem..." autocomplete="off">
+          </div>
         </div>
         <div id="contest-checklist-grid" class="contest-checklist-grid"></div>
       </div>
@@ -986,6 +1006,50 @@
           <span>Auto-checked on Accepted (Submit) &bull; Persisted locally</span>
         </span>
         <button type="button" id="btn-close-checklist-done" class="btn btn-outline-subtle">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Linked CP Practice Folders Modal -->
+  <div id="practice-folders-modal" class="modal-backdrop" style="display: none;">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div class="modal-title">
+          <i data-lucide="folder-git-2"></i>
+          <span>Linked CP Practice Folders (Read-Only / Copy-on-Edit)</span>
+        </div>
+        <button id="btn-close-practice-modal" class="btn-icon" title="Close">
+          <i data-lucide="x"></i>
+        </button>
+      </div>
+      <div class="modal-body modal-body-tall">
+        <p class="practice-modal-intro">
+          Link any local CP practice directory (e.g. <code>E:\CP Practice</code>). Subfolders like <code>TLE-800</code>, <code>TLE-900</code>, <code>CSES/Graph</code>, and <code>Binary-Search</code> automatically appear as selectable sheets with their <code>.cph</code> sample tests. Edits are saved safely in <code>user_workspaces</code> so your original files remain untouched.
+        </p>
+
+        <div class="practice-link-form">
+          <input type="text" id="practice-folder-input" class="practice-folder-input" placeholder="Enter local folder path (e.g. E:\CP Practice)" value="E:\CP Practice">
+          <button type="button" id="btn-link-practice-folder" class="btn btn-judge-all">
+            <i data-lucide="folder-plus"></i>
+            <span>Link Folder</span>
+          </button>
+        </div>
+
+        <div id="practice-modal-status" class="practice-modal-status" style="display: none;"></div>
+        <div id="practice-folders-list" class="practice-folders-list"></div>
+      </div>
+      <div class="modal-footer checklist-modal-footer">
+        <div class="practice-footer-actions">
+          <button type="button" id="btn-rescan-practice-folders" class="btn btn-outline-subtle">
+            <i data-lucide="refresh-cw"></i>
+            <span>Rescan Folders</span>
+          </button>
+          <button type="button" id="btn-enrich-cf-metadata" class="btn btn-outline-subtle" title="Fetch real titles, ratings, and tags via Codeforces API">
+            <i data-lucide="sparkles"></i>
+            <span>Sync CF Titles &amp; Tags</span>
+          </button>
+        </div>
+        <button type="button" id="btn-close-practice-done" class="btn btn-outline-subtle">Done</button>
       </div>
     </div>
   </div>

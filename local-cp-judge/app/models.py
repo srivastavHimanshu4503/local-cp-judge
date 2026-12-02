@@ -19,6 +19,7 @@ class SupportedLang(str, Enum):
     """Supported programming languages."""
     PYTHON = "python"
     JAVA = "java"
+    CPP = "cpp"
 
 
 class TestSuite(str, Enum):
@@ -77,16 +78,51 @@ class ProblemMeta(BaseModel):
         default=None,
         description="Original problem folder ID if this problem belongs to a mockup contest"
     )
+    is_practice: bool = Field(
+        default=False,
+        description="True if this problem originates from a linked local CP practice folder"
+    )
+    practice_root: Optional[str] = Field(
+        default=None,
+        description="Linked root practice directory path (e.g. 'E:\\\\CP Practice')"
+    )
+    source_file_map: dict[str, str] = Field(
+        default_factory=dict,
+        description="Read-only map of language ('cpp'/'python'/'java') to original source file on disk"
+    )
+    default_lang: Optional[str] = Field(
+        default=None,
+        description="Preferred initial language when opening this problem (e.g. 'cpp' or 'python')"
+    )
+    platform: str = Field(
+        default="domjudge",
+        description="Problem origin platform: 'domjudge', 'codeforces', 'cses', or 'local'"
+    )
+    external_url: Optional[str] = Field(
+        default=None,
+        description="External problem URL (e.g. Codeforces or CSES problemset page)"
+    )
+    rating: Optional[int] = Field(
+        default=None,
+        description="Problem difficulty rating (e.g. 800, 900) if available"
+    )
+    tags: list[str] = Field(
+        default_factory=list,
+        description="Algorithm/topic tags associated with this problem"
+    )
 
 
 class ContestMeta(BaseModel):
-    """Metadata for an extracted and indexed contest."""
+    """Metadata for an extracted contest or linked practice folder sheet."""
     model_config = ConfigDict(populate_by_name=True)
 
-    contest_id: str = Field(description="Contest slug, e.g. '15oct-contest'")
-    title: str = Field(description="Human-readable contest title")
-    created_at: str = Field(description="Extraction timestamp (ISO 8601 string)")
-    problems: list[ProblemMeta] = Field(default_factory=list, description="Ordered list of contest problems")
+    contest_id: str = Field(description="Contest or sheet slug identifier")
+    title: str = Field(description="Human-readable contest or sheet title")
+    created_at: str = Field(description="Extraction or scan timestamp (ISO 8601 string)")
+    is_practice: bool = Field(default=False, description="True if indexed from a linked CP practice folder")
+    practice_root: Optional[str] = Field(default=None, description="Linked practice root folder path")
+    sheet_path: Optional[str] = Field(default=None, description="Original sheet folder path on disk")
+    problems: list[ProblemMeta] = Field(default_factory=list, description="Ordered list of contest/sheet problems")
 
 
 class CodeUpdateRequest(BaseModel):
@@ -131,13 +167,14 @@ class OfficialSolutionItem(BaseModel):
 
 
 class ProblemSolutionsResponse(BaseModel):
-    """Catalog of official accepted Python and Java solutions for a problem."""
+    """Catalog of official accepted Python, Java, and C++ solutions for a problem."""
     model_config = ConfigDict(populate_by_name=True)
 
-    contest_id: str = Field(description="Contest identifier")
+    contest_id: str = Field(description="Contest or sheet identifier")
     problem_id: str = Field(description="Problem identifier")
     python: list[OfficialSolutionItem] = Field(default_factory=list, description="Accepted Python solutions")
     java: list[OfficialSolutionItem] = Field(default_factory=list, description="Accepted Java solutions")
+    cpp: list[OfficialSolutionItem] = Field(default_factory=list, description="Accepted C++ solutions")
 
 
 class OpenExternalRequest(BaseModel):
@@ -314,9 +351,50 @@ class AppConfig(BaseModel):
 
     host: str = Field(default="127.0.0.1", description="Server listen host")
     port: int = Field(default=8080, description="Server listen port")
+    cpp_cmd: str = Field(default="g++", description="C++ compiler binary or command")
+    cpp_std: str = Field(default="-std=c++20", description="C++ language standard flag")
     python_cmd: str = Field(default="python", description="Python interpreter command")
     javac_cmd: str = Field(default="javac", description="Java compiler binary or command")
     java_cmd: str = Field(default="java", description="Java runtime launcher command")
     max_preview_bytes: int = Field(default=500, description="Maximum bytes for input/output previews")
     default_time_limit_sec: float = Field(default=2.0, description="Fallback time limit if omitted in contest archive")
     default_memory_limit_mb: int = Field(default=1024, description="Fallback memory limit if omitted in archive")
+
+
+class LinkedPracticeFolderItem(BaseModel):
+    """Summary of a linked local CP practice folder root."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    path: str = Field(description="Absolute path to linked practice folder on disk")
+    label: str = Field(description="Display name for the practice root")
+    exists: bool = Field(default=True, description="True if folder currently exists on disk")
+    sheet_count: int = Field(default=0, description="Number of discovered practice sheets")
+    problem_count: int = Field(default=0, description="Total problems indexed under this folder")
+
+
+class LinkPracticeFolderRequest(BaseModel):
+    """Request payload to link or unlink a local CP practice root directory."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    path: str = Field(description="Directory path on disk, e.g. 'E:\\\\CP Practice'")
+
+
+class ResetWorkspaceRequest(BaseModel):
+    """Request to reset a user workspace file either to original read-only file or blank starter template."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    lang: str = Field(description="Target language: 'python', 'java', or 'cpp'")
+    mode: str = Field(default="blank", description="'blank' for clean starter template, 'original' to restore copy from source folder")
+
+
+class FetchStatementResult(BaseModel):
+    """Result of enriching or fetching external statement/metadata for a practice problem."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    success: bool = Field(default=False)
+    enriched_metadata: bool = Field(default=False)
+    statement_fetched: bool = Field(default=False)
+    samples_added: int = Field(default=0)
+    cf_blocked: bool = Field(default=False)
+    message: str = Field(default="")
+    problem: Optional[ProblemMeta] = Field(default=None)

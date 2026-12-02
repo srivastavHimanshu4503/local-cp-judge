@@ -98,14 +98,76 @@ def main() -> int:
 
         sc, _, sys_bytes = _get(base_url, "/api/system/status")
         assert sc == 200
-        print("System status:", sc, json.loads(sys_bytes.decode("utf-8"))["os_name"])
+        sys_data = json.loads(sys_bytes.decode("utf-8"))
+        print("System status:", sc, sys_data["os_name"], "C++ ready:", sys_data["compilers"].get("cpp", {}).get("available"))
+        assert sys_data["compilers"].get("cpp", {}).get("available") is True
 
-        # 2. List all contests (chronological order)
+        # Linked Practice Folders verification (E:\CP Practice)
+        pf_sc, _, pf_bytes = _get(base_url, "/api/practice/folders")
+        assert pf_sc == 200
+        linked_folders = json.loads(pf_bytes.decode("utf-8"))
+        print("Linked Practice Folders:", [(f["label"], f["sheet_count"], f["problem_count"]) for f in linked_folders])
+
+        # 2. List all contests + practice sheets
         sc, _, contests_bytes = _get(base_url, "/api/contests")
         assert sc == 200
-        contests = json.loads(contests_bytes.decode("utf-8"))
-        print("Contests count:", len(contests))
+        all_items = json.loads(contests_bytes.decode("utf-8"))
+        contests = [c for c in all_items if not c.get("is_practice")]
+        practice_sheets = [c for c in all_items if c.get("is_practice")]
+        print(f"Contests count: {len(contests)}, Practice Sheets count: {len(practice_sheets)}")
         assert len(contests) >= 9
+        if any(f["exists"] for f in linked_folders):
+            assert len(practice_sheets) >= 7, "Expected E:\\CP Practice subfolders as sheets"
+
+        # Verify copy-on-edit isolation & C++ execution on Binary-Search / 1_Eating Queries
+        bs_sheet = next((s for s in practice_sheets if s["contest_id"].endswith("--binary-search")), None)
+        if bs_sheet:
+            eq_prob = next((p for p in bs_sheet["problems"] if "Eating" in p["name"]), None)
+            assert eq_prob is not None and eq_prob["default_lang"] == "cpp" and eq_prob["sample_count"] >= 1
+            orig_cpp = Path(eq_prob["source_file_map"]["cpp"])
+            orig_bytes_before = orig_cpp.read_bytes()
+
+            c_sc, _, c_bytes = _get(base_url, f"/api/problems/{bs_sheet['contest_id']}/{eq_prob['problem_id']}/code?lang=cpp", headers=headers)
+            assert c_sc == 200
+            c_json = json.loads(c_bytes.decode("utf-8"))
+            assert "Eating Queries" in eq_prob["name"] and "#include" in c_json["code"]
+
+            # Save an edit to workspace and verify original E:\CP Practice file stays untouched!
+            put_code_req = urllib.request.Request(
+                base_url + f"/api/problems/{bs_sheet['contest_id']}/{eq_prob['problem_id']}/code",
+                data=json.dumps({"lang": "cpp", "code": c_json["code"] + "\n// edited test"}).encode("utf-8"),
+                headers={**headers, "Content-Type": "application/json"},
+                method="PUT",
+            )
+            with urllib.request.urlopen(put_code_req, timeout=10) as p_resp:
+                assert p_resp.status == 200
+            assert orig_cpp.read_bytes() == orig_bytes_before, "Original E:\\CP Practice file MUST remain untouched!"
+
+            # Run SSE sample judging with C++ (g++)
+            run_sc, _, run_sse = _get(
+                base_url,
+                f"/api/judge/run-stream?contest_id={bs_sheet['contest_id']}&problem_id={eq_prob['problem_id']}&lang=cpp&suite=sample",
+                headers=headers,
+            )
+            assert run_sc == 200
+            sse_text = run_sse.decode("utf-8", errors="replace")
+            assert '"overall_verdict":"AC"' in sse_text or '"overall_verdict": "AC"' in sse_text, f"Expected C++ AC in SSE: {sse_text}"
+            print(f"Verified E:\\CP Practice C++ copy-on-edit & AC run on {eq_prob['problem_id']}")
+
+        # Verify TLE-900 / A_1904 Python sample run & Codeforces external URL
+        tle900 = next((s for s in practice_sheets if s["contest_id"].endswith("--tle-900")), None)
+        if tle900:
+            a1904 = next((p for p in tle900["problems"] if p["problem_id"] == "A_1904"), None)
+            assert a1904 is not None and a1904["platform"] == "codeforces" and "codeforces.com/problemset/problem/1904/A" in (a1904.get("external_url") or "")
+            py_run_sc, _, py_sse = _get(
+                base_url,
+                f"/api/judge/run-stream?contest_id={tle900['contest_id']}&problem_id=A_1904&lang=python&suite=sample",
+                headers=headers,
+            )
+            assert py_run_sc == 200
+            py_sse_text = py_sse.decode("utf-8", errors="replace")
+            assert '"overall_verdict":"AC"' in py_sse_text or '"overall_verdict": "AC"' in py_sse_text
+            print("Verified TLE-900/A_1904 CF URL & Python AC sample run!")
 
         pdf_contests = {"15oct-contest", "22oct-contest", "makeup-contest", "29oct-source"}
         total_problems = 0

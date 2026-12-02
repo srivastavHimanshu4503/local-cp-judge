@@ -1,7 +1,10 @@
 {
   "contest_id": "17sep-contest",
   "title": "17Sep Contest",
-  "created_at": "2026-11-25T22:31:54.794839+00:00",
+  "created_at": "2026-12-02T17:59:46.765267+00:00",
+  "is_practice": false,
+  "practice_root": null,
+  "sheet_path": null,
   "problems": [
     {
       "problem_id": "A-alternating-sequences",
@@ -18,14 +21,26 @@
       "workspace_dir": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\A-alternating-sequences\\workspace",
       "files": {
         "python": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\A-alternating-sequences\\workspace\\solution.py",
-        "java": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\A-alternating-sequences\\workspace\\Main.java"
+        "java": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\A-alternating-sequences\\workspace\\Main.java",
+        "cpp": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\A-alternating-sequences\\workspace\\solution.cpp"
       },
       "reference_submissions": {
         "accepted": [
           "Main.java",
           "solution.py"
         ]
-      }
+      },
+      "source_contest_id": null,
+      "source_contest_title": null,
+      "source_problem_id": null,
+      "is_practice": false,
+      "practice_root": null,
+      "source_file_map": {},
+      "default_lang": null,
+      "platform": "domjudge",
+      "external_url": null,
+      "rating": null,
+      "tags": []
     },
     {
       "problem_id": "B-philosophers-stone",
@@ -42,14 +57,26 @@
       "workspace_dir": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\B-philosophers-stone\\workspace",
       "files": {
         "python": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\B-philosophers-stone\\workspace\\solution.py",
-        "java": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\B-philosophers-stone\\workspace\\Main.java"
+        "java": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\B-philosophers-stone\\workspace\\Main.java",
+        "cpp": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\B-philosophers-stone\\workspace\\solution.cpp"
       },
       "reference_submissions": {
         "accepted": [
           "Main.java",
           "solution.py"
         ]
-      }
+      },
+      "source_contest_id": null,
+      "source_contest_title": null,
+      "source_problem_id": null,
+      "is_practice": false,
+      "practice_root": null,
+      "source_file_map": {},
+      "default_lang": null,
+      "platform": "domjudge",
+      "external_url": null,
+      "rating": null,
+      "tags": []
     },
     {
       "problem_id": "C-alphacode",
@@ -66,14 +93,26 @@
       "workspace_dir": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\C-alphacode\\workspace",
       "files": {
         "python": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\C-alphacode\\workspace\\solution.py",
-        "java": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\C-alphacode\\workspace\\Main.java"
+        "java": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\C-alphacode\\workspace\\Main.java",
+        "cpp": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\C-alphacode\\workspace\\solution.cpp"
       },
       "reference_submissions": {
         "accepted": [
           "Main.java",
           "solution.py"
         ]
-      }
+      },
+      "source_contest_id": null,
+      "source_contest_title": null,
+      "source_problem_id": null,
+      "is_practice": false,
+      "practice_root": null,
+      "source_file_map": {},
+      "default_lang": null,
+      "platform": "domjudge",
+      "external_url": null,
+      "rating": null,
+      "tags": []
     },
     {
       "problem_id": "D-aibohphobia",
@@ -90,14 +129,26 @@
       "workspace_dir": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\D-aibohphobia\\workspace",
       "files": {
         "python": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\D-aibohphobia\\workspace\\solution.py",
-        "java": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\D-aibohphobia\\workspace\\Main.java"
+        "java": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\D-aibohphobia\\workspace\\Main.java",
+        "cpp": "E:\\Personal projects\\DSA Visualizer\\local-cp-judge\\workspaces\\17sep-contest\\D-aibohphobia\\workspace\\solution.cpp"
       },
       "reference_submissions": {
         "accepted": [
           "Main.java",
           "solution.py"
         ]
-      }
+      },
+      "source_contest_id": null,
+      "source_contest_title": null,
+      "source_problem_id": null,
+      "is_practice": false,
+      "practice_root": null,
+      "source_file_map": {},
+      "default_lang": null,
+      "platform": "domjudge",
+      "external_url": null,
+      "rating": null,
+      "tags": []
     }
   ]
 }

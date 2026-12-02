@@ -10,6 +10,8 @@ local-cp-judge/.venv/
 # Compiled Artifacts, Builds & Per-User Sessions
 local-cp-judge/build/
 local-cp-judge/user_workspaces/
+local-cp-judge/practice_cache/
+local-cp-judge/linked_practice_folders.json
 **/.build/
 **/.cph/
 *.exe
