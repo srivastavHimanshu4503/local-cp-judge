@@ -396,7 +396,7 @@ class PracticeRegistry:
             cf_contest_id = cf_cid
             cf_index = cf_idx
             external_url = external_url or f"https://codeforces.com/problemset/problem/{cf_cid}/{cf_idx}"
-            cf_submit_url = f"https://codeforces.com/contest/{cf_cid}/submit"
+            cf_submit_url = f"https://codeforces.com/problemset/submit/{cf_cid}/{cf_idx}"
             short_name = f"{cf_idx}·{cf_cid}"
 
             cf_info = by_key.get(cf_key)
@@ -464,7 +464,7 @@ class PracticeRegistry:
             tags = list(cf_title_hit.get("tags") or [])
             if cf_contest_id and cf_index:
                 external_url = f"https://codeforces.com/problemset/problem/{cf_contest_id}/{cf_index}"
-                cf_submit_url = f"https://codeforces.com/contest/{cf_contest_id}/submit"
+                cf_submit_url = f"https://codeforces.com/problemset/submit/{cf_contest_id}/{cf_index}"
 
         return {
             "short_name": short_name,
@@ -983,6 +983,86 @@ class PracticeRegistry:
         )
         return res
 
+    def normalize_cf_statement_html(self, raw_html: str, title: str = "Problem Statement") -> str:
+        """
+        Formats imported Codeforces `.problem-statement` HTML into crisp Obsidian Dark HTML
+        using KaTeX math auto-rendering (`$$$...$$$` -> `$...$`), clean sample pre blocks,
+        and absolute Codeforces asset links. Safe to run on both raw snippets and full HTML docs.
+        """
+        body_html = (raw_html or "").strip()
+        stmt_match = re.search(
+            r'(<div\s+class=["\'][^"\']*\bproblem-statement\b[^"\']*["\'][^>]*>[\s\S]*)$',
+            body_html,
+            re.IGNORECASE,
+        )
+        if "<main" in body_html and stmt_match:
+            inner = stmt_match.group(1)
+            inner = re.sub(r"</main>\s*</body>\s*</html>\s*$", "", inner, flags=re.IGNORECASE)
+            body_html = inner
+
+        # Strip leftover MathJax assistive DOM / script tags if copied after MathJax rendered
+        body_html = re.sub(r"<mjx-assistive-mml[\s\S]*?</mjx-assistive-mml>", "", body_html, flags=re.IGNORECASE)
+        body_html = re.sub(r'<script[^>]*type=["\']math/tex[^"\']*["\'][^>]*>[\s\S]*?</script>', "", body_html, flags=re.IGNORECASE)
+
+        # Resolve relative Codeforces asset URLs
+        body_html = re.sub(r'(\b(?:src|href)=["\'])/', r'\1https://codeforces.com/', body_html, flags=re.IGNORECASE)
+
+        # Normalize sample <pre> blocks containing CF .test-example-line children into clean text
+        def _clean_cf_pre(m: re.Match[str]) -> str:
+            inner_pre = m.group(1)
+            if "test-example-line" in inner_pre:
+                ci = re.sub(r'<div[^>]*class=["\']test-example-line[^"\']*["\'][^>]*>', "", inner_pre)
+                ci = ci.replace("</div>", "\n").replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n")
+                clean_txt = html_lib.unescape(re.sub(r"<[^>]+>", "", ci)).strip("\r\n")
+                return f'<pre class="cf-sample-pre">{html_lib.escape(clean_txt)}</pre>'
+            clean_txt = html_lib.unescape(re.sub(r"<br\s*/?>", "\n", inner_pre, flags=re.IGNORECASE))
+            clean_txt = re.sub(r"<[^>]+>", "", clean_txt).strip("\r\n")
+            return f'<pre class="cf-sample-pre">{html_lib.escape(clean_txt)}</pre>'
+
+        body_html = re.sub(
+            r"<pre(?:\s+[^>]*)?>([\s\S]*?)</pre>",
+            _clean_cf_pre,
+            body_html,
+            flags=re.IGNORECASE,
+        )
+
+        # Convert Codeforces $$$...$$$ delimiters to KaTeX $$...$$ (display) and $...$ (inline)
+        body_html = re.sub(r"\${6}([\s\S]*?)\${6}", lambda m: f"$$ {m.group(1).strip()} $$", body_html)
+        body_html = re.sub(r"\${3}([\s\S]*?)\${3}", lambda m: f"${m.group(1).strip()}$", body_html)
+
+        # Clean stray blank spacer paragraphs CF leaves at the bottom
+        body_html = re.sub(r"<p>\s*(?:&nbsp;)?\s*</p>", "", body_html, flags=re.IGNORECASE)
+
+        return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>{html_lib.escape(title)}</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js"></script>
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/contrib/auto-render.min.js"></script>
+  <script>
+    document.addEventListener("DOMContentLoaded", function() {{
+      if (window.renderMathInElement) {{
+        window.renderMathInElement(document.body, {{
+          delimiters: [
+            {{left: "$$", right: "$$", display: true}},
+            {{left: "\\[", right: "\\]", display: true}},
+            {{left: "$", right: "$", display: false}},
+            {{left: "\\(", right: "\\)", display: false}}
+          ],
+          throwOnError: false,
+          strict: false
+        }});
+      }}
+    }});
+  </script>
+</head>
+<body>
+  <main class="statement-container">{body_html}</main>
+</body>
+</html>"""
+
     def _raw_text_to_html_and_samples(
         self,
         title: str,
@@ -990,7 +1070,7 @@ class PracticeRegistry:
     ) -> tuple[str, list[dict[str, str]]]:
         """
         Converts pasted Codeforces/AtCoder/CSES plain text (e.g. Ctrl+A -> Ctrl+C from browser)
-        into clean semantic HTML AND extracts InputCopy/OutputCopy sample pairs automatically.
+        into clean semantic HTML with KaTeX math rendering AND extracts sample pairs automatically.
         """
         lines = [ln.rstrip() for ln in (raw_text or "").splitlines()]
         samples: list[dict[str, str]] = []
@@ -1029,11 +1109,35 @@ class PracticeRegistry:
             elif stripped.startswith("time limit per test") or stripped.startswith("memory limit per test"):
                 html_parts.append(f"<p><em>{html_lib.escape(stripped)}</em></p>")
             else:
-                html_parts.append(f"<p>{html_lib.escape(stripped)}</p>")
+                conv = re.sub(r"\${6}([\s\S]*?)\${6}", lambda m: f"$$ {m.group(1).strip()} $$", stripped)
+                conv = re.sub(r"\${3}([\s\S]*?)\${3}", lambda m: f"${m.group(1).strip()}$", conv)
+                html_parts.append(f"<p>{html_lib.escape(conv)}</p>")
 
         doc = f"""<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="UTF-8"><title>{html_lib.escape(title)}</title></head>
+<head>
+  <meta charset="UTF-8">
+  <title>{html_lib.escape(title)}</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js"></script>
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/contrib/auto-render.min.js"></script>
+  <script>
+    document.addEventListener("DOMContentLoaded", function() {{
+      if (window.renderMathInElement) {{
+        window.renderMathInElement(document.body, {{
+          delimiters: [
+            {{left: "$$", right: "$$", display: true}},
+            {{left: "\\[", right: "\\]", display: true}},
+            {{left: "$", right: "$", display: false}},
+            {{left: "\\(", right: "\\)", display: false}}
+          ],
+          throwOnError: false,
+          strict: false
+        }});
+      }}
+    }});
+  </script>
+</head>
 <body>
   <main class="statement-container">
     {''.join(html_parts)}
@@ -1097,11 +1201,10 @@ class PracticeRegistry:
         ]
 
         if raw_html:
-            # Normalize CF statement HTML cleanly with MathJax / KaTeX support
-            cleaned_html = re.sub(r'src="/', 'src="https://codeforces.com/', raw_html)
+            # Extract sample tests cleanly if bookmarklet didn't pass explicit samples array
             if not extracted_samples:
-                inputs = re.findall(r'<div\s+class=["\']input["\'][^>]*>[\s\S]*?<pre[^>]*>([\s\S]*?)</pre>', cleaned_html, re.IGNORECASE)
-                outputs = re.findall(r'<div\s+class=["\']output["\'][^>]*>[\s\S]*?<pre[^>]*>([\s\S]*?)</pre>', cleaned_html, re.IGNORECASE)
+                inputs = re.findall(r'<div\s+class=["\']input["\'][^>]*>[\s\S]*?<pre[^>]*>([\s\S]*?)</pre>', raw_html, re.IGNORECASE)
+                outputs = re.findall(r'<div\s+class=["\']output["\'][^>]*>[\s\S]*?<pre[^>]*>([\s\S]*?)</pre>', raw_html, re.IGNORECASE)
                 if inputs and outputs and len(inputs) == len(outputs):
                     for raw_in, raw_out in zip(inputs, outputs):
                         ci = re.sub(r'<div[^>]*class=["\']test-example-line[^"\']*["\'][^>]*>', '', raw_in)
@@ -1112,20 +1215,7 @@ class PracticeRegistry:
                         co = html_lib.unescape(re.sub(r"<[^>]+>", "", co)).strip() + "\n"
                         extracted_samples.append({"input": ci, "output": co})
 
-            doc_html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <title>{html_lib.escape(payload.title or first_prob.name)}</title>
-  <script>
-    window.MathJax = {{ tex: {{ inlineMath: [['$$$','$$$'], ['$', '$']], displayMath: [['$$$$$$','$$$$$$']] }} }};
-  </script>
-  <script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
-</head>
-<body>
-  <main class="statement-container">{cleaned_html}</main>
-</body>
-</html>"""
+            doc_html = self.normalize_cf_statement_html(raw_html, title=payload.title or first_prob.name)
         elif raw_text:
             doc_html, text_samples = self._raw_text_to_html_and_samples(payload.title or first_prob.name, raw_text)
             if not extracted_samples:
@@ -1253,11 +1343,18 @@ class PracticeRegistry:
     def render_practice_action_banner(self, contest: ContestMeta, prob: ProblemMeta) -> str:
         """Compact action bar injected above cached HTML statements for practice problems."""
         ext_link = ""
+        submit_btn = ""
         if prob.external_url:
             lbl = "Codeforces" if prob.platform == "codeforces" else ("CSES" if prob.platform == "cses" else "External")
             ext_link = (
                 f'<a class="p-bar-btn" href="{html_lib.escape(prob.external_url)}" '
                 f'target="_blank" rel="noopener">Open {lbl} &#8599;</a>'
+            )
+        if prob.cf_submit_url or prob.external_url:
+            lbl_sub = "Submit CF" if prob.platform == "codeforces" else ("Submit CSES" if prob.platform == "cses" else "Submit Ext")
+            submit_btn = (
+                f'<button type="button" onclick="window.parent.postMessage({{type:\'submit_practice_external\',contestId:\'{html_lib.escape(contest.contest_id)}\',problemId:\'{html_lib.escape(prob.problem_id)}\'}},\'*\')" '
+                f'style="background:#10b981;color:#052e16;font-weight:600;border:1px solid #34d399;border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer;">{lbl_sub} &#8599;</button>'
             )
         rating_pill = f'<span class="p-bar-pill p-bar-rate">{prob.rating}</span>' if prob.rating else ""
         return f"""
@@ -1267,7 +1364,8 @@ class PracticeRegistry:
             {rating_pill}
             <span style="color:#a1a1aa;">Copy-on-edit &bull; Original untouched</span>
           </div>
-          <div style="display:flex;align-items:center;gap:8px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            {submit_btn}
             {ext_link}
             <button type="button" onclick="window.parent.postMessage({{type:'open_practice_importer',contestId:'{html_lib.escape(contest.contest_id)}',problemId:'{html_lib.escape(prob.problem_id)}'}},'*')" style="background:#27272a;color:#e4e4e7;border:1px solid #3f3f46;border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer;">Re-Import / Paste</button>
           </div>

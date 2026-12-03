@@ -1665,7 +1665,7 @@ function renderSubmissionsHistory() {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `sub-history-item ${entry.id === state.activeSubmissionId ? "active" : ""}`;
-      const langLabel = entry.lang === "java" ? "Java" : "Python";
+      const langLabel = entry.lang === "cpp" ? "C++ 20" : (entry.lang === "java" ? "Java" : "Python");
       const countText = entry.suite === "custom_stdin"
         ? "Stdin"
         : (entry.verdict === "CE" ? "CE" : `${entry.passed}/${entry.total}`);
@@ -2697,8 +2697,9 @@ async function selectProblem(problemId) {
   updateLeftSubmissionsBadge();
   updateTimerDisplay();
 
-  // Load code from disk
-  await loadActiveCode();
+  // Load code from disk (force=true ensures freshly selected problem replaces prior editor buffer)
+  state.isDirty = false;
+  await loadActiveCode(true);
 }
 
 function populateStressRefSelector(refSubs) {
@@ -2803,15 +2804,30 @@ async function loadActiveCode(force = false) {
     return;
   }
 
+  const reqSeq = (state._loadCodeSeq = (state._loadCodeSeq || 0) + 1);
+  const reqContestId = state.activeContestId;
+  const reqProblemId = state.activeProblemId;
+  const reqLang = state.activeLang;
+  const reqRefPath = state.activeRefPath;
+
   try {
-    let url = `/api/problems/${state.activeContestId}/${state.activeProblemId}/code?lang=${state.activeLang}`;
-    if (state.activeRefPath) {
-      url += `&ref_path=${encodeURIComponent(state.activeRefPath)}`;
+    let url = `/api/problems/${reqContestId}/${reqProblemId}/code?lang=${reqLang}`;
+    if (reqRefPath) {
+      url += `&ref_path=${encodeURIComponent(reqRefPath)}`;
     }
 
     const res = await fetch(url);
-    if (!res.ok) throw new Error("Failed to load code");
+    if (!res.ok) throw new Error(`Failed to load code (HTTP ${res.status})`);
     const data = await res.json();
+
+    // Discard stale response if user switched problems or languages mid-request
+    if (
+      reqSeq !== state._loadCodeSeq ||
+      state.activeContestId !== reqContestId ||
+      state.activeProblemId !== reqProblemId
+    ) {
+      return;
+    }
 
     setEditorCode(data.code, data.lang);
     if (elements.langSelect) {
@@ -3007,7 +3023,7 @@ async function startJudging(suite) {
         results: state.testResults.slice(),
         code: runCodeSnapshot,
       });
-      if (executedSuite === "all" && recorded) {
+      if (executedSuite === "all" && recorded && !(state.activeProblem && state.activeProblem.is_practice)) {
         openLeftSubmissions(recorded.id);
       }
     }
@@ -3016,7 +3032,12 @@ async function startJudging(suite) {
 
   es.onerror = (err) => {
     console.error("SSE connection error:", err);
-    stopJudging();
+    if (state.isJudging) {
+      stopJudging();
+      renderCompileErrorResult("Connection to local judge stream failed or was interrupted. Please click Submit / Run again.");
+    } else {
+      stopJudging();
+    }
   };
 }
 
@@ -3089,7 +3110,29 @@ function renderCompileErrorResult(errorText) {
     }
   }
 
+  updatePracticeSubmitBarVisibility();
   refreshIcons();
+}
+
+function updatePracticeSubmitBarVisibility() {
+  if (!elements.lcPracticeSubmitBar) return;
+  const prob = state.activeProblem;
+  const isPractice = Boolean(prob && prob.is_practice);
+  elements.lcPracticeSubmitBar.style.display = isPractice ? "flex" : "none";
+  if (isPractice) {
+    if (elements.btnSubmitExternal) {
+      const submitUrl = prob.cf_submit_url || prob.external_url || "";
+      elements.btnSubmitExternal.style.display = submitUrl ? "inline-flex" : "none";
+    }
+    if (elements.btnVerifyCfVerdict) {
+      const isCf = prob.platform === "codeforces" || Boolean(prob.cf_contest_id);
+      elements.btnVerifyCfVerdict.style.display = isCf ? "inline-flex" : "none";
+    }
+    if (elements.btnStressVsOriginal) {
+      const hasOrig = Boolean(prob.source_file_map && Object.keys(prob.source_file_map).length > 0);
+      elements.btnStressVsOriginal.style.display = hasOrig ? "inline-flex" : "none";
+    }
+  }
 }
 
 function renderLeetCodeResult(summary) {
@@ -3199,25 +3242,7 @@ function renderLeetCodeResult(summary) {
   }
 
   // Practice Submit Follow-Up Bar (Copy & Submit Externally, Verify CF Handle Verdict, Stress vs Original)
-  if (elements.lcPracticeSubmitBar) {
-    const prob = state.activeProblem;
-    const isPractice = Boolean(prob && prob.is_practice);
-    elements.lcPracticeSubmitBar.style.display = isPractice ? "flex" : "none";
-    if (isPractice) {
-      if (elements.btnSubmitExternal) {
-        const submitUrl = prob.cf_submit_url || prob.external_url || "";
-        elements.btnSubmitExternal.style.display = submitUrl ? "inline-flex" : "none";
-      }
-      if (elements.btnVerifyCfVerdict) {
-        const isCf = prob.platform === "codeforces" || Boolean(prob.cf_contest_id);
-        elements.btnVerifyCfVerdict.style.display = isCf ? "inline-flex" : "none";
-      }
-      if (elements.btnStressVsOriginal) {
-        const hasOrig = Boolean(prob.source_file_map && Object.keys(prob.source_file_map).length > 0);
-        elements.btnStressVsOriginal.style.display = hasOrig ? "inline-flex" : "none";
-      }
-    }
-  }
+  updatePracticeSubmitBarVisibility();
 
   // Display only wrong/failed cases on failure, or sample cases on success
   let displayCases = [];
@@ -4388,28 +4413,58 @@ async function saveImportedStatement() {
   }
 }
 
-async function submitPracticeOnExternalJudge() {
+function copyTextSyncFallback(text) {
+  if (!text) return false;
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return Boolean(ok);
+  } catch (err) {
+    return false;
+  }
+}
+
+function submitPracticeOnExternalJudge() {
   const prob = state.activeProblem;
   if (!prob) return;
   const code = getEditorCode();
-  let copied = false;
-  if (code && navigator.clipboard && navigator.clipboard.writeText) {
-    try {
-      await navigator.clipboard.writeText(code);
-      copied = true;
-    } catch (err) {
-      copied = false;
-    }
-  }
   const submitUrl = prob.cf_submit_url || prob.external_url;
-  if (submitUrl) {
-    window.open(submitUrl, "_blank", "noopener");
+
+  // Perform copy synchronously and open new tab immediately inside click gesture so popup blockers never block it
+  let copied = copyTextSyncFallback(code);
+  if (code && navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(code).catch(() => {});
+    copied = true;
   }
+
+  let opened = null;
+  if (submitUrl) {
+    opened = window.open(submitUrl, "_blank", "noopener");
+  }
+
   if (elements.practiceSubmitMsg) {
     elements.practiceSubmitMsg.style.display = "inline-block";
-    elements.practiceSubmitMsg.textContent = copied
-      ? "Workspace code copied to clipboard! Paste & submit on the opened judge tab."
-      : "Opened online judge Submit page.";
+    if (!submitUrl) {
+      elements.practiceSubmitMsg.textContent = copied
+        ? "Workspace code copied to clipboard! (No external submit URL found for this file.)"
+        : "No external submit URL found for this problem.";
+    } else if (!opened) {
+      elements.practiceSubmitMsg.textContent = copied
+        ? `Code copied! Popup blocked — open: ${submitUrl}`
+        : `Popup blocked — open: ${submitUrl}`;
+    } else {
+      elements.practiceSubmitMsg.textContent = copied
+        ? "Code copied to clipboard & online judge Submit page opened! Paste and submit there, then click Verify CF Verdict."
+        : "Opened online judge Submit page. Paste your solution and submit there.";
+    }
   }
 }
 
@@ -4586,6 +4641,8 @@ function initEventListeners() {
       }
     } else if (evt.data.type === "open_practice_importer") {
       openImportStatementModal();
+    } else if (evt.data.type === "submit_practice_external") {
+      submitPracticeOnExternalJudge();
     }
   });
 

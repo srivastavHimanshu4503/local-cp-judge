@@ -183,7 +183,7 @@ def main() -> int:
         if tle900:
             a1904 = next((p for p in tle900["problems"] if p["problem_id"] == "A_1904"), None)
             assert a1904 is not None and a1904["platform"] == "codeforces" and "codeforces.com/problemset/problem/1904/A" in (a1904.get("external_url") or "")
-            assert "contest/1904/submit" in (a1904.get("cf_submit_url") or "")
+            assert "problemset/submit/1904/A" in (a1904.get("cf_submit_url") or "")
             py_run_sc, _, py_sse = _get(
                 base_url,
                 f"/api/judge/run-stream?contest_id={tle900['contest_id']}&problem_id=A_1904&lang=python&suite=sample",
@@ -205,7 +205,7 @@ def main() -> int:
                 eq_ref = next((p for p in bs_refreshed["problems"] if "Eating" in p["name"]), None)
                 assert eq_ref is not None
                 assert eq_ref.get("cf_contest_id") == "1676" and eq_ref.get("cf_index") == "E", f"Expected Eating Queries -> 1676E, got {eq_ref}"
-                assert "contest/1676/submit" in (eq_ref.get("cf_submit_url") or "")
+                assert "problemset/submit/1676/E" in (eq_ref.get("cf_submit_url") or "")
                 print(f"Verified CF title lookup: {eq_ref['name']} -> {eq_ref['cf_contest_id']}{eq_ref['cf_index']}")
 
             # Verify CSES live statement auto-scrape + automatic sample test extraction (Counting Rooms / 1192)

@@ -12,6 +12,8 @@ import string
 import subprocess
 import sys
 import tempfile
+import threading
+import uuid
 from pathlib import Path
 from typing import AsyncGenerator, Optional
 
@@ -166,6 +168,23 @@ def _is_local_request(request: Request) -> bool:
     return host in ("127.0.0.1", "::1", "localhost")
 
 
+_WORKSPACE_SEED_LOCK = threading.Lock()
+
+
+def _atomic_copy_file(src: Path, target_file: Path) -> None:
+    """Copies src to target_file atomically via a same-directory temporary file."""
+    tmp_path = target_file.with_name(f".{target_file.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        shutil.copy2(src, tmp_path)
+        os.replace(tmp_path, target_file)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def _seed_single_workspace_file(
     shared_problem_dir: Path,
     target_file: Path,
@@ -182,15 +201,15 @@ def _seed_single_workspace_file(
     if prefer_original and prob and prob.source_file_map.get(lang_key):
         src_orig = Path(prob.source_file_map[lang_key])
         if src_orig.exists() and src_orig.is_file() and src_orig.stat().st_size > 0:
-            shutil.copy2(src_orig, target_file)
+            _atomic_copy_file(src_orig, target_file)
             return
 
     prob_tpl = resolve_problem_template(shared_problem_dir, lang_key)
     global_tpl = TEMPLATES_DIR / GLOBAL_TEMPLATES[lang_key]
     if prob_tpl and prob_tpl.exists():
-        shutil.copy2(prob_tpl, target_file)
+        _atomic_copy_file(prob_tpl, target_file)
     elif global_tpl.exists():
-        shutil.copy2(global_tpl, target_file)
+        _atomic_copy_file(global_tpl, target_file)
     else:
         target_file.write_text("", encoding="utf-8")
 
@@ -201,12 +220,13 @@ def _seed_user_workspace(
     prob: Optional[ProblemMeta] = None,
 ) -> None:
     """Initializes an isolated per-user workspace from read-only source/templates without touching originals."""
-    workspace_dir.mkdir(parents=True, exist_ok=True)
-    for lang_key in ("python", "java", "cpp"):
-        dst = workspace_dir / LANG_FILENAMES[lang_key]
-        uninitialized = dst.exists() and dst.stat().st_size == 0
-        if not dst.exists() or uninitialized:
-            _seed_single_workspace_file(shared_problem_dir, dst, lang_key, prob=prob, prefer_original=True)
+    with _WORKSPACE_SEED_LOCK:
+        workspace_dir.mkdir(parents=True, exist_ok=True)
+        for lang_key in ("python", "java", "cpp"):
+            dst = workspace_dir / LANG_FILENAMES[lang_key]
+            uninitialized = dst.exists() and dst.stat().st_size == 0
+            if not dst.exists() or uninitialized:
+                _seed_single_workspace_file(shared_problem_dir, dst, lang_key, prob=prob, prefer_original=True)
 
 
 def get_problem_dirs(
@@ -879,6 +899,114 @@ blockquote p { margin: 0 !important; }
   border-radius: 5px !important;
   margin-right: 8px !important;
 }
+/* Codeforces imported .problem-statement Obsidian formatting */
+.problem-statement .header {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 8px 10px !important;
+  margin: 0 0 22px 0 !important;
+  padding: 0 0 16px 0 !important;
+  border-bottom: 1px solid #27272A !important;
+  text-align: left !important;
+}
+.problem-statement .header .title {
+  flex: 0 0 100% !important;
+  font-size: 27px !important;
+  font-weight: 700 !important;
+  line-height: 1.25 !important;
+  letter-spacing: -0.02em !important;
+  color: #FAFAFA !important;
+  margin: 0 0 4px 0 !important;
+}
+.problem-statement .header .time-limit,
+.problem-statement .header .memory-limit,
+.problem-statement .header .input-file,
+.problem-statement .header .output-file {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  padding: 4px 11px !important;
+  border-radius: 999px !important;
+  background: #141720 !important;
+  border: 1px solid #27272A !important;
+  font-size: 13.5px !important;
+  line-height: 1.4 !important;
+  color: #FAFAFA !important;
+}
+.problem-statement .header .property-title {
+  color: #A1A1AA !important;
+  font-weight: 500 !important;
+}
+.problem-statement .header .property-title::after {
+  content: ":" !important;
+}
+.problem-statement .tex-font-style-tt {
+  font-family: "JetBrains Mono", Consolas, monospace !important;
+  background: #18181B !important;
+  border: 1px solid #27272A !important;
+  color: #FAFAFA !important;
+  font-size: 0.9em !important;
+  padding: 1px 6px !important;
+  border-radius: 5px !important;
+}
+.problem-statement .tex-font-style-bf {
+  font-weight: 700 !important;
+  color: #FAFAFA !important;
+}
+.problem-statement .tex-font-style-it {
+  font-style: italic !important;
+  color: #F4F4F5 !important;
+}
+.problem-statement .sample-tests .section-title {
+  margin-bottom: 12px !important;
+}
+.problem-statement .sample-test {
+  border: 1px solid #27272A !important;
+  border-radius: 10px !important;
+  overflow: hidden !important;
+  background: #111115 !important;
+  margin-bottom: 16px !important;
+}
+.problem-statement .sample-test .input,
+.problem-statement .sample-test .output {
+  margin: 0 !important;
+  padding: 0 !important;
+}
+.problem-statement .sample-test .output {
+  border-top: 1px solid #27272A !important;
+}
+.problem-statement .sample-test .input .title,
+.problem-statement .sample-test .output .title {
+  background: #18181B !important;
+  color: #A1A1AA !important;
+  font-size: 12.5px !important;
+  font-weight: 700 !important;
+  text-transform: uppercase !important;
+  letter-spacing: 0.05em !important;
+  padding: 7px 14px !important;
+  border-bottom: 1px solid #27272A !important;
+}
+.problem-statement .sample-test pre,
+.problem-statement pre.cf-sample-pre {
+  background: #0D0F14 !important;
+  border: none !important;
+  border-left: none !important;
+  border-radius: 0 !important;
+  margin: 0 !important;
+  padding: 12px 14px !important;
+  font-size: 15px !important;
+  line-height: 1.55 !important;
+  color: #FAFAFA !important;
+  white-space: pre-wrap !important;
+}
+.problem-statement .test-example-line {
+  line-height: 1.55 !important;
+}
+.katex {
+  font-size: 1.03em !important;
+  color: #F4F4F5 !important;
+}
 </style>"""
 
 
@@ -1000,6 +1128,12 @@ async def get_problem_statement(
     for candidate in [problem_dir / "statement.html", problem_dir / "problem.html", problem_dir / "statement" / "problem.html"]:
         if candidate.exists() and candidate.is_file():
             raw_html = candidate.read_text(encoding="utf-8", errors="replace")
+            if prob.is_practice and "problem-statement" in raw_html and ("$$$" in raw_html or "mathjax" in raw_html or "test-example-line" in raw_html):
+                raw_html = practice_registry.normalize_cf_statement_html(raw_html, title=prob.name)
+                try:
+                    candidate.write_text(raw_html, encoding="utf-8")
+                except OSError:
+                    pass
             if prob.is_practice:
                 action_bar = practice_registry.render_practice_action_banner(contest, prob)
                 if re.search(r"<body[^>]*>", raw_html, re.IGNORECASE):
