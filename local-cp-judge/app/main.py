@@ -1007,6 +1007,9 @@ blockquote p { margin: 0 !important; }
   font-size: 1.03em !important;
   color: #F4F4F5 !important;
 }
+.katex-mathml {
+  user-select: none !important;
+}
 </style>"""
 
 
@@ -1128,7 +1131,13 @@ async def get_problem_statement(
     for candidate in [problem_dir / "statement.html", problem_dir / "problem.html", problem_dir / "statement" / "problem.html"]:
         if candidate.exists() and candidate.is_file():
             raw_html = candidate.read_text(encoding="utf-8", errors="replace")
-            if prob.is_practice and "problem-statement" in raw_html and ("$$$" in raw_html or "mathjax" in raw_html or "test-example-line" in raw_html):
+            if prob.is_practice and "problem-statement" in raw_html and (
+                "$$$" in raw_html
+                or "mathjax" in raw_html
+                or "test-example-line" in raw_html
+                or r'left: "\["' in raw_html
+                or r'left: "\("' in raw_html
+            ):
                 raw_html = practice_registry.normalize_cf_statement_html(raw_html, title=prob.name)
                 try:
                     candidate.write_text(raw_html, encoding="utf-8")
