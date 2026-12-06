@@ -196,7 +196,7 @@ def main() -> int:
 
         # Verify CF API enrichment (contest+index AND title-named problems like Eating Queries -> 1676E)
         if practice_sheets:
-            enr_sc, enr_data = _request_json(base_url, "/api/practice/enrich-cf", method="POST", timeout=35)
+            enr_sc, enr_data = _request_json(base_url, "/api/practice/enrich-cf", method="POST", timeout=60)
             assert enr_sc == 200 and enr_data.get("success") is True, f"CF enrich failed: {enr_data}"
             _, _, refreshed_bytes = _get(base_url, "/api/contests")
             refreshed_sheets = [c for c in json.loads(refreshed_bytes.decode("utf-8")) if c.get("is_practice")]
@@ -252,7 +252,7 @@ def main() -> int:
             # Verify /api/practice/settings and /api/practice/sync-cf-verdicts (restore original cf_handle afterwards)
             _, prev_settings = _request_json(base_url, "/api/practice/settings", method="GET")
             try:
-                cf_sc, cf_sync = _request_json(base_url, "/api/practice/sync-cf-verdicts?handle=tourist", method="POST", timeout=35)
+                cf_sc, cf_sync = _request_json(base_url, "/api/practice/sync-cf-verdicts?handle=tourist", method="POST", timeout=60)
                 assert cf_sc == 200 and cf_sync.get("success") is True and cf_sync.get("total_cf_solved_keys", 0) > 0
                 print(f"Verified CF verdict sync API: {cf_sync['message']}")
             finally:

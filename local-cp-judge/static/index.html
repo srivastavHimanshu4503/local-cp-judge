@@ -22,11 +22,11 @@
       </button>
 
       <div class="brand">
-        <span class="brand-logo" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="3" y="3" width="18" height="18" rx="4"></rect>
-            <polyline points="9 9 6 12 9 15"></polyline>
-            <polyline points="15 9 18 12 15 15"></polyline>
+        <span class="brand-logo lc-brand-emblem" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <rect x="2" y="2" width="20" height="20" rx="6" fill="rgba(255,161,22,0.14)" stroke="#FFA116" stroke-width="1.6"/>
+            <path d="M9.5 8.5L6.5 12L9.5 15.5" stroke="#FFA116" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M14.5 8.5L17.5 12L14.5 15.5" stroke="#FAFAFA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </span>
         <span class="brand-title">Local CP Judge</span>
@@ -141,19 +141,19 @@
     <!-- Left Pane: Problem Description & Submission History -->
     <section id="pane-pdf" class="pane pane-pdf pane-statement">
       <div class="statement-header">
-        <div class="console-tabs left-pane-tabs" id="left-pane-tabs" role="tablist">
-          <button type="button" class="view-tab left-tab active" data-left-tab="description">
-            <i data-lucide="file-text"></i>
+        <div class="console-tabs left-pane-tabs" id="left-pane-tabs" role="tablist" aria-label="Problem Sections">
+          <button type="button" class="view-tab left-tab active" data-left-tab="description" role="tab" aria-selected="true">
+            <i data-lucide="file-text" class="tab-icon-desc"></i>
             <span>Description</span>
           </button>
-          <button type="button" class="view-tab left-tab" data-left-tab="submissions">
-            <i data-lucide="history"></i>
+          <button type="button" class="view-tab left-tab" data-left-tab="submissions" role="tab" aria-selected="false">
+            <i data-lucide="history" class="tab-icon-sub"></i>
             <span>Submissions</span>
             <span id="left-sub-count" class="left-tab-count" style="display: none;">0</span>
           </button>
-          <button type="button" id="btn-left-tab-solution" class="view-tab left-tab" data-left-tab="solution">
-            <i data-lucide="lightbulb"></i>
-            <span>Solution</span>
+          <button type="button" id="btn-left-tab-solution" class="view-tab left-tab" data-left-tab="solution" role="tab" aria-selected="false">
+            <i data-lucide="lightbulb" class="tab-icon-sol"></i>
+            <span>Solutions</span>
           </button>
         </div>
         <div class="statement-header-actions">
@@ -368,11 +368,15 @@
     <div id="workspace-right" class="workspace-right">
       <!-- Upper Section: Consolidated Code Editor -->
       <section id="pane-editor" class="pane pane-editor">
-        <!-- Unified 44px Editor Toolbar -->
+        <!-- Unified LeetCode Code Header Bar -->
         <div class="editor-tabbar">
           <div class="editor-tabbar-left">
+            <div class="lc-code-badge">
+              <i data-lucide="code-2" class="lc-code-badge-icon"></i>
+              <span>Code</span>
+            </div>
+            <span class="editor-header-sep" aria-hidden="true"></span>
             <div class="lang-select-wrap">
-              <i data-lucide="code-2" class="lang-select-icon"></i>
               <select id="lang-select" class="select-compact select-lang" title="Select Programming Language">
                 <option value="python">Python 3 (solution.py)</option>
                 <option value="cpp">C++ 20 (solution.cpp)</option>
@@ -425,7 +429,17 @@
           </div>
         </div>
 
-        <!-- Slim 28px Breadcrumb Strip -->
+        <!-- Code Editor Canvas -->
+        <div class="editor-body" id="editor-body">
+          <div id="editor-container" class="editor-monaco"></div>
+          <textarea id="editor-fallback" class="editor-fallback" spellcheck="false" style="display: none;"></textarea>
+          <div id="editor-dropzone" class="editor-dropzone" style="display: none;">
+            <i data-lucide="file-code" class="dropzone-icon"></i>
+            <span class="dropzone-text">Drop code file (.py, .cpp, .java) to load into workspace</span>
+          </div>
+        </div>
+
+        <!-- LeetCode-Style Slim Editor Status & Breadcrumb Footer -->
         <div class="path-bar">
           <div class="path-display">
             <span id="file-path-display" class="breadcrumb-path" title="Local path on disk">.../workspace/solution.py</span>
@@ -458,16 +472,6 @@
             </button>
           </div>
         </div>
-
-        <!-- Code Editor Canvas -->
-        <div class="editor-body" id="editor-body">
-          <div id="editor-container" class="editor-monaco"></div>
-          <textarea id="editor-fallback" class="editor-fallback" spellcheck="false" style="display: none;"></textarea>
-          <div id="editor-dropzone" class="editor-dropzone" style="display: none;">
-            <i data-lucide="file-code" class="dropzone-icon"></i>
-            <span class="dropzone-text">Drop code file (.py, .cpp, .java) to load into workspace</span>
-          </div>
-        </div>
       </section>
 
       <!-- Horizontal Resizer (Editor vs Test Runner) -->
@@ -477,18 +481,22 @@
       <section id="pane-console" class="pane pane-console">
         <!-- 40px Clean Underline Tab Header -->
         <div class="console-header">
-          <div class="console-tabs">
-            <button class="view-tab active" data-view="verdicts">
-              <span>Test Verdicts</span>
+          <div class="console-tabs" role="tablist" aria-label="Test Runner Tabs">
+            <button class="view-tab active" data-view="verdicts" role="tab" aria-selected="true">
+              <i data-lucide="terminal-square" class="tab-icon-result"></i>
+              <span>Test Result</span>
             </button>
-            <button class="view-tab" data-view="samples">
-              <span>Sample Cases</span>
+            <button class="view-tab" data-view="samples" role="tab" aria-selected="false">
+              <i data-lucide="check-square" class="tab-icon-case"></i>
+              <span>Testcase</span>
               <span id="sample-edited-dot" class="tab-edited-dot" style="display: none;" title="Sample test cases modified"></span>
             </button>
-            <button class="view-tab" data-view="custom">
+            <button class="view-tab" data-view="custom" role="tab" aria-selected="false">
+              <i data-lucide="sliders-horizontal" class="tab-icon-custom"></i>
               <span>Custom Input</span>
             </button>
-            <button class="view-tab" data-view="stress">
+            <button class="view-tab" data-view="stress" role="tab" aria-selected="false">
+              <i data-lucide="crosshair" class="tab-icon-stress"></i>
               <span>Stress Tester</span>
             </button>
           </div>

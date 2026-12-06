@@ -1358,16 +1358,16 @@ class PracticeRegistry:
             )
         rating_pill = f'<span class="p-bar-pill p-bar-rate">{prob.rating}</span>' if prob.rating else ""
         return f"""
-        <div class="practice-top-action-bar" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 14px;background:#12151c;border:1px solid #27272a;border-radius:8px;margin-bottom:16px;font-size:12.5px;">
+        <div class="practice-top-action-bar" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 12px;background:#262626;border:1px solid rgba(255,255,255,0.08);border-radius:8px;margin-bottom:16px;font-size:12.5px;">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span style="color:#34d399;font-weight:600;">{html_lib.escape(contest.title)}</span>
+            <span style="color:#2CBA5C;font-weight:600;">{html_lib.escape(contest.title)}</span>
             {rating_pill}
             <span style="color:#a1a1aa;">Copy-on-edit &bull; Original untouched</span>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             {submit_btn}
             {ext_link}
-            <button type="button" onclick="window.parent.postMessage({{type:'open_practice_importer',contestId:'{html_lib.escape(contest.contest_id)}',problemId:'{html_lib.escape(prob.problem_id)}'}},'*')" style="background:#27272a;color:#e4e4e7;border:1px solid #3f3f46;border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer;">Re-Import / Paste</button>
+            <button type="button" onclick="window.parent.postMessage({{type:'open_practice_importer',contestId:'{html_lib.escape(contest.contest_id)}',problemId:'{html_lib.escape(prob.problem_id)}'}},'*')" style="background:#333333;color:#e4e4e7;border:1px solid rgba(255,255,255,0.12);border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer;">Re-Import / Paste</button>
           </div>
         </div>
         """
@@ -1487,12 +1487,12 @@ class PracticeRegistry:
   <style>
     body {{
       margin: 0;
-      padding: 20px 24px 36px;
-      background: #09090B;
+      padding: 18px 22px 36px;
+      background: #1A1A1A;
       color: #e4e4e7;
       font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-      font-size: 15px;
-      line-height: 1.6;
+      font-size: 14.5px;
+      line-height: 1.65;
     }}
     .p-header {{ border-bottom: 1px solid #27272a; padding-bottom: 16px; margin-bottom: 16px; }}
     .p-meta-row {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }}
@@ -1522,25 +1522,25 @@ class PracticeRegistry:
       border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; font-size: 13px; color: #cbd5e1;
     }}
     .p-info-box {{
-      background: #12151c; border: 1px solid #27272a; border-radius: 8px;
+      background: #262626; border: 1px solid rgba(255,255,255,0.08); border-radius: 8px;
       padding: 12px 14px; margin-bottom: 16px; font-size: 13px; color: #a1a1aa;
     }}
     .p-info-box ul {{ margin: 6px 0 0 18px; padding: 0; }}
     .p-info-box code {{
-      color: #e4e4e7; background: #1e222b; padding: 1px 5px; border-radius: 4px;
+      color: #e4e4e7; background: #333333; padding: 1px 5px; border-radius: 4px;
       font-family: 'JetBrains Mono', monospace; font-size: 12px;
     }}
-    .p-sample-card {{ background: #12151c; border: 1px solid #27272a; border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }}
+    .p-sample-card {{ background: #262626; border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }}
     .p-sample-title {{ font-weight: 600; font-size: 13.5px; color: #f4f4f5; margin-bottom: 10px; }}
     .p-sample-src {{ font-weight: 400; color: #71717a; font-size: 12px; }}
     .p-sample-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }}
     .p-io-label {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: #a1a1aa; margin-bottom: 4px; }}
     .p-io-pre {{
-      margin: 0; padding: 10px; background: #09090B; border: 1px solid #27272a; border-radius: 6px;
+      margin: 0; padding: 10px; background: #1E1E1E; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px;
       font-family: 'JetBrains Mono', monospace; font-size: 13px; color: #e4e4e7; white-space: pre-wrap; word-break: break-word;
     }}
     .p-empty-samples {{
-      background: #12151c; border: 1px dashed #3f3f46; border-radius: 8px; padding: 16px; color: #a1a1aa; font-size: 13.5px;
+      background: #262626; border: 1px dashed rgba(255,255,255,0.16); border-radius: 8px; padding: 16px; color: #a1a1aa; font-size: 13.5px;
     }}
   </style>
 </head>

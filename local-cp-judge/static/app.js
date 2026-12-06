@@ -312,7 +312,7 @@ const elements = {
   btnJudgeAll: document.getElementById("btn-judge-all"),
   btnStopJudge: document.getElementById("btn-stop-judge"),
   chkFailFast: document.getElementById("chk-fail-fast"),
-  viewTabs: document.querySelectorAll(".view-tab"),
+  viewTabs: document.querySelectorAll(".pane-console .console-tabs .view-tab"),
   viewVerdicts: document.getElementById("view-verdicts"),
   viewSamples: document.getElementById("view-samples"),
   viewCustom: document.getElementById("view-custom"),
@@ -682,24 +682,24 @@ function initMonacoEditor() {
         base: "vs-dark",
         inherit: true,
         rules: [
-          { token: "comment", foreground: "6B7280", fontStyle: "italic" },
-          { token: "keyword", foreground: "A78BFA" },
-          { token: "string", foreground: "34D399" },
-          { token: "number", foreground: "FBBF24" },
-          { token: "type", foreground: "60A5FA" },
+          { token: "comment", foreground: "6A9955", fontStyle: "italic" },
+          { token: "keyword", foreground: "C586C0" },
+          { token: "string", foreground: "CE9178" },
+          { token: "number", foreground: "B5CEA8" },
+          { token: "type", foreground: "4EC9B0" },
         ],
         colors: {
-          "editor.background": "#0D0D11",
-          "editor.foreground": "#FAFAFA",
-          "editorLineNumber.foreground": "#52525B",
-          "editorLineNumber.activeForeground": "#A1A1AA",
-          "editorGutter.background": "#0D0D11",
-          "editor.lineHighlightBackground": "#141419",
-          "editorCursor.foreground": "#FAFAFA",
-          "editor.selectionBackground": "#27272A",
-          "scrollbarSlider.background": "#27272A80",
-          "scrollbarSlider.hoverBackground": "#3F3F46B0",
-          "scrollbarSlider.activeBackground": "#52525BB0",
+          "editor.background": "#1E1E1E",
+          "editor.foreground": "#D4D4D4",
+          "editorLineNumber.foreground": "#6E7681",
+          "editorLineNumber.activeForeground": "#D4D4D4",
+          "editorGutter.background": "#1E1E1E",
+          "editor.lineHighlightBackground": "#282828",
+          "editorCursor.foreground": "#F5F5F5",
+          "editor.selectionBackground": "#264F78",
+          "scrollbarSlider.background": "#45454A80",
+          "scrollbarSlider.hoverBackground": "#5A5A60B0",
+          "scrollbarSlider.activeBackground": "#727278B0",
         },
       });
 
@@ -1545,7 +1545,9 @@ function setLeftTab(tabName) {
   state.leftTab = target;
   if (elements.leftPaneTabs) {
     elements.leftPaneTabs.querySelectorAll(".left-tab").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.leftTab === target);
+      const isSelected = btn.dataset.leftTab === target;
+      btn.classList.toggle("active", isSelected);
+      btn.setAttribute("aria-selected", isSelected ? "true" : "false");
     });
   }
   if (elements.leftViewDescription) {
@@ -3498,7 +3500,11 @@ async function deleteCustomTest(name) {
 // =====================================================================
 
 function setConsoleView(targetView) {
-  elements.viewTabs.forEach((t) => t.classList.toggle("active", t.dataset.view === targetView));
+  elements.viewTabs.forEach((t) => {
+    const isSelected = t.dataset.view === targetView;
+    t.classList.toggle("active", isSelected);
+    t.setAttribute("aria-selected", isSelected ? "true" : "false");
+  });
   if (elements.viewVerdicts) elements.viewVerdicts.classList.toggle("active", targetView === "verdicts");
   if (elements.viewSamples) elements.viewSamples.classList.toggle("active", targetView === "samples");
   if (elements.viewCustom) elements.viewCustom.classList.toggle("active", targetView === "custom");
