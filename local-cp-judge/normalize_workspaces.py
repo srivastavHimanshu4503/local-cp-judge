@@ -3,8 +3,9 @@ from pathlib import Path
 
 from app.parser import parse_contest_dir, resolve_problem_template
 
-workspaces_root = Path(r"E:\Personal projects\DSA Visualizer\local-cp-judge\workspaces")
-templates_root = Path(r"E:\Personal projects\DSA Visualizer\local-cp-judge\templates")
+BASE_DIR = Path(__file__).resolve().parent
+workspaces_root = BASE_DIR / "workspaces"
+templates_root = BASE_DIR / "templates"
 
 # remove duplicate 15oct-contest/15oct-contest if present
 dup = workspaces_root / "15oct-contest" / "15oct-contest"
