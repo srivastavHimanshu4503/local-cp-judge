@@ -2878,6 +2878,19 @@ async def run_stress_test(
 # Static File Mount & Root Route
 # =====================================================================
 
+@app.get("/favicon.ico")
+def get_favicon():
+    """Serves inline SVG favicon so browsers never log a 404 on /favicon.ico."""
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">'
+        '<rect x="2" y="2" width="20" height="20" rx="6" fill="#1A1A1A" stroke="#FFA116" stroke-width="1.6"/>'
+        '<path d="M9.5 8.5L6.5 12L9.5 15.5" stroke="#FFA116" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'
+        '<path d="M14.5 8.5L17.5 12L14.5 15.5" stroke="#FAFAFA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'
+        '</svg>'
+    )
+    return Response(content=svg, media_type="image/svg+xml")
+
+
 @app.get("/visualizer")
 def get_visualizer():
     """Serves AlgoLens interactive Recursion / DP / Graph DSA visualizer."""

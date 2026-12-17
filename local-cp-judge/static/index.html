@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Local CP Judge</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect x='2' y='2' width='20' height='20' rx='6' fill='%231A1A1A' stroke='%23FFA116' stroke-width='1.6'/%3E%3Cpath d='M9.5 8.5L6.5 12L9.5 15.5' stroke='%23FFA116' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M14.5 8.5L17.5 12L14.5 15.5' stroke='%23FAFAFA' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -30,57 +31,40 @@
       <div class="landing-hero">
         <div class="landing-brand-row">
           <span class="brand-logo lc-brand-emblem" aria-hidden="true">
-            <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
               <rect x="2" y="2" width="20" height="20" rx="6" fill="rgba(255,161,22,0.14)" stroke="#FFA116" stroke-width="1.6"/>
               <path d="M9.5 8.5L6.5 12L9.5 15.5" stroke="#FFA116" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
               <path d="M14.5 8.5L17.5 12L14.5 15.5" stroke="#FAFAFA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
           </span>
-          <span class="landing-badge">Offline ICPC &amp; Codeforces Judge</span>
+          <span class="landing-brand-name">Local CP Judge</span>
         </div>
 
-        <h1 class="landing-title">Your Personal Competitive Programming Studio.</h1>
+        <h1 class="landing-title">Solve Contests Offline, Save Everything Per Account.</h1>
         <p class="landing-subtitle">
-          Solve DOMjudge &amp; ICPC contest archives with sample + secret testcases, run virtual contests with ICPC penalties, sync Codeforces/CSES practice folders, and save every workspace &amp; accepted solution per user account.
+          A focused local judge for ICPC / DOMjudge archives, Codeforces &amp; CSES practice folders with sample + secret testcases in Python 3, C++ 20, and Java.
         </p>
 
         <div class="landing-stats-row">
           <div class="landing-stat-pill"><strong id="landing-stat-contests">10</strong> Contests</div>
           <div class="landing-stat-pill"><strong id="landing-stat-problems">40</strong> Problems</div>
           <div class="landing-stat-pill"><strong>770+</strong> Sample &amp; Secret Tests</div>
-          <div class="landing-stat-pill"><strong>C++20 / Py3 / Java</strong></div>
         </div>
 
-        <div class="landing-features-grid">
-          <div class="landing-feature-card">
-            <i data-lucide="user-check"></i>
-            <div>
-              <strong>Saved Per-User State</strong>
-              <span>Code, AC backups, history, checklists, virtual round standings, themes &amp; layout persist per account.</span>
-            </div>
-          </div>
-          <div class="landing-feature-card">
+        <ul class="landing-highlights-list">
+          <li>
+            <i data-lucide="shield-check"></i>
+            <span><strong>Isolated user accounts</strong> — source code, accepted snapshots, checklists, and virtual contest standings persist locally per user.</span>
+          </li>
+          <li>
             <i data-lucide="trophy"></i>
-            <div>
-              <strong>Virtual Contest Simulator</strong>
-              <span>Configurable contest clock, +20m ICPC wrong-attempt penalties, live matrix &amp; upsolve unlock.</span>
-            </div>
-          </div>
-          <div class="landing-feature-card">
-            <i data-lucide="palette"></i>
-            <div>
-              <strong>Curated IDE Themes</strong>
-              <span>Switch between LeetCode Dark, Midnight Navy, Catppuccin, GitHub Dark &amp; Clean Light.</span>
-            </div>
-          </div>
-          <div class="landing-feature-card">
-            <i data-lucide="columns-3"></i>
-            <div>
-              <strong>Drag-Drop Dockable Sidebar</strong>
-              <span>Dock the navigator Left/Right, drag-swap Statement &amp; Editor panes, or drop .zip/.cpp/.in files directly.</span>
-            </div>
-          </div>
-        </div>
+            <span><strong>Virtual Contest mode</strong> — configurable countdown, ICPC +20m penalty tracking, and 1-click upsolve mode.</span>
+          </li>
+          <li>
+            <i data-lucide="sliders"></i>
+            <span><strong>Customizable workspace</strong> — 6 synced editor/UI themes and a drag-dockable Left/Right navigator sidebar.</span>
+          </li>
+        </ul>
       </div>
 
       <div class="landing-auth-wrap">
@@ -123,7 +107,7 @@
             <i data-lucide="compass"></i>
             <span>Continue as Guest</span>
           </button>
-          <p class="auth-footnote">All accounts &amp; workspaces are stored locally on your machine (`user_workspaces/.auth.db`) — zero internet required.</p>
+          <p class="auth-footnote">All accounts &amp; workspaces are stored locally inside <code>user_workspaces/.auth.db</code> — zero internet required.</p>
         </div>
       </div>
     </div>
@@ -132,11 +116,11 @@
   <!-- Slim LeetCode-Inspired Top Navigation Bar (52px) -->
   <header class="topbar">
     <div class="topbar-left">
-      <button id="btn-toggle-nav-sidebar" class="btn-icon btn-sidebar-toggle active" title="Toggle Drag-Drop Problem Sidebar (Ctrl+\)">
+      <button id="btn-toggle-nav-sidebar" class="btn-icon btn-sidebar-toggle active" title="Toggle Problem Navigator Sidebar (Ctrl+\)">
         <i data-lucide="columns-2"></i>
       </button>
 
-      <button id="btn-toggle-sidebar" class="btn-icon btn-sidebar-toggle active" title="Toggle Problem Description Panel (Ctrl+B)">
+      <button id="btn-toggle-sidebar" class="btn-icon btn-sidebar-toggle" style="display: none;" title="Show Problem Description Panel (Ctrl+B)">
         <i data-lucide="panel-left"></i>
       </button>
 
@@ -311,7 +295,7 @@
 
       <div id="sidebar-dropzone" class="sidebar-dropzone" title="Drop a .zip contest, .cpp/.py/.java solution, or .in testcase">
         <i data-lucide="upload-cloud"></i>
-        <span>Drop <code>.zip</code>, <code>.cpp/.py/.java</code>, or <code>.in</code></span>
+        <span>Drop <code>.zip</code>, code, or <code>.in</code></span>
       </div>
     </aside>
 
@@ -403,7 +387,7 @@
           </div>
 
           <div id="sub-detail-view" class="sub-detail-view" style="display: none;">
-            <div id="sub-detail-banner" class="lc-verdict-banner-card">
+            <div id="sub-detail-banner" class="lc-verdict-banner-card" style="display: none;">
               <div class="verdict-banner-icon-box">
                 <i data-lucide="check-circle-2" id="sub-detail-banner-icon"></i>
               </div>
@@ -570,9 +554,9 @@
             <span class="editor-header-sep" aria-hidden="true"></span>
             <div class="lang-select-wrap">
               <select id="lang-select" class="select-compact select-lang" title="Select Programming Language">
-                <option value="python">Python 3 (solution.py)</option>
-                <option value="cpp">C++ 20 (solution.cpp)</option>
-                <option value="java">Java (Main.java)</option>
+                <option value="python">Python 3</option>
+                <option value="cpp">C++ 20</option>
+                <option value="java">Java</option>
               </select>
             </div>
           </div>

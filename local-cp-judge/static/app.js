@@ -1407,12 +1407,18 @@ function toggleSidebar(forceOpen = null) {
   if (shouldOpen) {
     elements.panePdf.classList.remove("collapsed");
     if (elements.resizerCols) elements.resizerCols.classList.remove("hidden");
-    if (elements.btnToggleSidebar) elements.btnToggleSidebar.classList.add("active");
+    if (elements.btnToggleSidebar) {
+      elements.btnToggleSidebar.classList.add("active");
+      elements.btnToggleSidebar.style.display = "none";
+    }
     state.isSidebarOpen = true;
   } else {
     elements.panePdf.classList.add("collapsed");
     if (elements.resizerCols) elements.resizerCols.classList.add("hidden");
-    if (elements.btnToggleSidebar) elements.btnToggleSidebar.classList.remove("active");
+    if (elements.btnToggleSidebar) {
+      elements.btnToggleSidebar.classList.remove("active");
+      elements.btnToggleSidebar.style.display = "inline-flex";
+    }
     state.isSidebarOpen = false;
   }
   refreshIcons();
@@ -1969,17 +1975,7 @@ function selectSubmissionEntry(entry) {
   const langLabel = formatSubLangLabel(entry.lang);
 
   if (elements.subDetailBanner) {
-    const isAc = entry.verdict === "AC";
-    elements.subDetailBanner.className = `lc-verdict-banner-card ${isAc ? "banner-solved" : "banner-failed"}`;
-    if (elements.subDetailBannerIcon) {
-      elements.subDetailBannerIcon.setAttribute("data-lucide", isAc ? "check-circle-2" : "alert-circle");
-    }
-    if (elements.subDetailBannerTitle) {
-      elements.subDetailBannerTitle.textContent = `${entry.kind}: ${verdictName}`;
-    }
-    if (elements.subDetailBannerSubtitle) {
-      elements.subDetailBannerSubtitle.textContent = `${langLabel} • ${formatRunClock(entry.timestamp)}`;
-    }
+    elements.subDetailBanner.style.display = "none";
   }
 
   if (elements.subDetailVerdict) {
@@ -1988,12 +1984,13 @@ function selectSubmissionEntry(entry) {
   }
 
   if (elements.subDetailCounter) {
+    const metaSuffix = ` · ${langLabel} · ${formatRunClock(entry.timestamp)}`;
     if (entry.suite === "custom_stdin") {
-      elements.subDetailCounter.textContent = "Custom Input Execution";
+      elements.subDetailCounter.textContent = `Custom Input${metaSuffix}`;
     } else if (entry.verdict === "CE") {
-      elements.subDetailCounter.textContent = "Build failed";
+      elements.subDetailCounter.textContent = `Build failed${metaSuffix}`;
     } else {
-      elements.subDetailCounter.textContent = `${entry.passed} / ${entry.total} testcases passed`;
+      elements.subDetailCounter.textContent = `${entry.passed} / ${entry.total} testcases passed${metaSuffix}`;
     }
   }
 
@@ -2926,11 +2923,13 @@ function renderTimerBreakdownModal() {
     elements.modalVcPenalty.textContent = `${stats.totalPenaltyMin} min`;
   }
   if (elements.modalContestClockLabel) {
-    elements.modalContestClockLabel.textContent = isContest ? "Remaining / Elapsed" : "Contest Elapsed";
+    elements.modalContestClockLabel.textContent = isContest
+      ? `Remaining (${formatDuration(cTimer.contestElapsedSec, false)} used)`
+      : "Contest Elapsed";
   }
   if (elements.modalContestTotal) {
     elements.modalContestTotal.textContent = isContest
-      ? `${formatDuration(cTimer.countdownRemainingSec, true)} (${formatDuration(cTimer.contestElapsedSec, false)} used)`
+      ? formatDuration(cTimer.countdownRemainingSec, true)
       : formatDuration(cTimer.contestElapsedSec, true);
   }
   if (elements.modalQuestionsSum) {
@@ -6393,6 +6392,14 @@ const THEME_CATALOG = [
     isLight: true,
     swatches: ["#F1F5F9", "#FFFFFF", "#D97706", "#16A34A"],
   },
+  {
+    id: "nord-frost",
+    name: "Nord Frost",
+    desc: "Arctic slate palette & frosty blue-green tones",
+    monaco: "nord-frost",
+    isLight: false,
+    swatches: ["#242933", "#2E3440", "#88C0D0", "#A3BE8C"],
+  },
 ];
 
 function getThemeMeta(themeId) {
@@ -6489,12 +6496,32 @@ function registerMonacoThemes() {
       "editor.selectionBackground": "#BFDBFE",
     },
   });
+  window.monaco.editor.defineTheme("nord-frost", {
+    base: "vs-dark",
+    inherit: true,
+    rules: [
+      { token: "comment", foreground: "616E88", fontStyle: "italic" },
+      { token: "keyword", foreground: "81A1C1" },
+      { token: "string", foreground: "A3BE8C" },
+      { token: "number", foreground: "B48EAD" },
+    ],
+    colors: {
+      "editor.background": "#2E3440",
+      "editor.foreground": "#ECEFF4",
+      "editorLineNumber.foreground": "#616E88",
+      "editorGutter.background": "#2E3440",
+      "editor.lineHighlightBackground": "#3B4252",
+      "editor.selectionBackground": "#434C5E",
+    },
+  });
 }
 
 function syncStatementIframeTheme() {
   try {
     const doc = elements.pdfViewer && elements.pdfViewer.contentDocument;
-    if (!doc || !doc.head) return;
+    if (!doc) return;
+    const mountTarget = doc.body || doc.documentElement;
+    if (!mountTarget) return;
     const old = doc.getElementById("lc-iframe-theme-sync");
     if (old) old.remove();
 
@@ -6505,19 +6532,56 @@ function syncStatementIframeTheme() {
     style.id = "lc-iframe-theme-sync";
     if (meta.isLight) {
       style.textContent = `
-        html, body { background: #FFFFFF !important; color: #0F172A !important; }
-        h1, h2, h3, h4, strong { color: #0F172A !important; }
-        p, li, td, th, span, div { color: #1E293B; }
-        pre, code, .sample-box, .sample-test, .io-block { background: #F8FAFC !important; color: #0F172A !important; border-color: #CBD5E1 !important; }
-        .obsidian-origin-banner, .problem-meta-bar, .meta-pill { background: #F1F5F9 !important; color: #334155 !important; border-color: #CBD5E1 !important; }
-        a { color: #2563EB !important; }
+        :root {
+          color-scheme: light !important;
+          --paper: #FFFFFF !important;
+          --panel: #F8FAFC !important;
+          --ink: #0F172A !important;
+          --muted: #475569 !important;
+          --accent: #0F172A !important;
+          --rule: rgba(15, 23, 42, 0.12) !important;
+          --line: rgba(15, 23, 42, 0.12) !important;
+          --bg-app: #FFFFFF !important;
+          --bg-panel: #F8FAFC !important;
+          --bg-surface-subtle: #F1F5F9 !important;
+          --border-subtle: rgba(15, 23, 42, 0.12) !important;
+          --text-primary: #0F172A !important;
+          --text-secondary: #334155 !important;
+          --text-muted: #64748B !important;
+        }
+        html, body { background: #FFFFFF !important; background-color: #FFFFFF !important; color: #0F172A !important; }
+        h1, h1.title, .title-row h1, h2, .section-title, h3, h4, strong, b, .dp-analysis-card h3 { color: #0F172A !important; }
+        header, header#title-block-header, h2, .section-title, hr, .page-break { border-color: #E2E8F0 !important; }
+        p, li, td, span, div, em, .subtitle, .meta, h1 + p em, .sample h3, .example h3 { color: #1E293B !important; }
+        h1 .letter, .letter { color: #16A34A !important; }
+        .meta-chip, .obsidian-origin-banner, .problem-meta-bar, .meta-pill, .problem-chip, .tag-chip {
+          background: #F1F5F9 !important;
+          background-color: #F1F5F9 !important;
+          color: #334155 !important;
+          border-color: #CBD5E1 !important;
+        }
+        code, pre, div.sourceCode, .io-card, .insight-box, .explain, .example-explanation, .dp-analysis-card, .dp-analysis-card pre, .sample-box, .sample-test, .io-block, blockquote {
+          background: #F8FAFC !important;
+          background-color: #F8FAFC !important;
+          color: #0F172A !important;
+          border-color: #CBD5E1 !important;
+        }
+        .io-card pre { background: transparent !important; border: none !important; }
+        .io-card .io-header, .io-card-header, th { background: #F1F5F9 !important; color: #0F172A !important; border-color: #CBD5E1 !important; }
+        .io-card-title, .io-card .io-body, .io-card pre, .dp-analysis-card p, .dp-analysis-card li, pre code { color: #0F172A !important; }
+        td { background: #FFFFFF !important; color: #1E293B !important; border-color: #CBD5E1 !important; }
+        .obsidian-ext-link, a, a:visited, .source-link { color: #2563EB !important; }
       `;
     } else {
       style.textContent = `
-        html, body { background: ${meta.swatches[1]} !important; }
+        :root {
+          --paper: ${meta.swatches[1]} !important;
+          --bg-app: ${meta.swatches[1]} !important;
+        }
+        html, body { background: ${meta.swatches[1]} !important; background-color: ${meta.swatches[1]} !important; }
       `;
     }
-    doc.head.appendChild(style);
+    mountTarget.appendChild(style);
   } catch (e) {}
 }
 
@@ -6976,6 +7040,7 @@ function applyLayoutState({ skipSave = false } = {}) {
   if (elements.btnToggleNavSidebar) {
     elements.btnToggleNavSidebar.classList.toggle("active", Boolean(navSidebarOpen));
   }
+  document.body.classList.toggle("nav-sidebar-collapsed", !navSidebarOpen);
   if (elements.panePdf && statementWidth && state.isSidebarOpen) {
     elements.panePdf.style.flex = `0 0 ${statementWidth}px`;
   }
