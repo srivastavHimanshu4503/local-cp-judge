@@ -3,6 +3,7 @@ from __future__ import annotations
 import html as html_lib
 import json
 import re
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -205,12 +206,16 @@ class PracticeRegistry:
 
     def ensure_scanned(self) -> None:
         if not self._initialized:
-            # Auto-warm CF and CSES caches if completely absent (fail-safe offline)
-            if not self.cf_cache_file.exists():
-                self.enrich_from_cf_api(force_refresh=False, rescan=False)
-            if not self.cses_cache_file.exists():
-                self.enrich_from_cses_list(force_refresh=False, rescan=False)
             self.rescan_all()
+            # Warm CF and CSES caches in the background only when practice folders exist
+            if self.get_linked_paths() and (not self.cf_cache_file.exists() or not self.cses_cache_file.exists()):
+                def _warm_caches() -> None:
+                    if not self.cf_cache_file.exists():
+                        self.enrich_from_cf_api(force_refresh=False, rescan=True)
+                    if not self.cses_cache_file.exists():
+                        self.enrich_from_cses_list(force_refresh=False, rescan=True)
+
+                threading.Thread(target=_warm_caches, daemon=True).start()
 
     def link_folder(self, folder_path: str) -> LinkedPracticeFolderItem:
         p = Path((folder_path or "").strip())

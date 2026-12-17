@@ -40,7 +40,7 @@ if not exist ".venv\Scripts\python.exe" (
 
 :: Extract & initialize all contest archives (samples, hidden tests, statements, starter templates)
 if exist "..\bootstrap_contests.py" (
-    echo [INFO] Verifying & preparing contest archives...
+    echo [INFO] Verifying and preparing contest archives...
     .venv\Scripts\python.exe ..\bootstrap_contests.py
     if errorlevel 1 (
         echo [WARN] Contest bootstrap reported an issue. Continuing startup...
@@ -49,7 +49,7 @@ if exist "..\bootstrap_contests.py" (
 
 :: Open the default browser once the local server is listening
 echo [INFO] Starting Local CP Judge on http://127.0.0.1:8080 ...
-start "" /min powershell -NoProfile -WindowStyle Hidden -Command "for($i=0;$i -lt 40;$i++){try{$r=Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:8080/api/system/status' -TimeoutSec 1;if($r.StatusCode -eq 200){Start-Process 'http://127.0.0.1:8080';break}}catch{Start-Sleep -Milliseconds 250}}"
+start "" /min powershell -NoProfile -WindowStyle Hidden -Command "for($i=0;$i -lt 120;$i++){try{$r=Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:8080/api/system/status' -TimeoutSec 1;if($r.StatusCode -eq 200){Start-Process 'http://127.0.0.1:8080';break}}catch{Start-Sleep -Milliseconds 250}}"
 
 :: Start Uvicorn ASGI server
 .venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8080
