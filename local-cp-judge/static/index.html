@@ -47,6 +47,11 @@
           <span>Mock</span>
         </button>
 
+        <button type="button" id="btn-command-palette" class="btn-header-nav btn-cmd-palette" title="Quick Jump to Any Contest, Sheet, Problem or Action (Ctrl+K)">
+          <i data-lucide="search"></i>
+          <kbd class="kbd-hint">Ctrl+K</kbd>
+        </button>
+
         <div class="problem-nav-group">
           <div class="problem-select-wrap">
             <span id="active-problem-dot" class="problem-status-dot active-dot" aria-hidden="true"></span>
@@ -115,6 +120,10 @@
           <i data-lucide="rotate-ccw"></i>
         </button>
       </div>
+
+      <button id="btn-open-visualizer" class="btn-icon btn-toolchain" title="Open AlgoLens DSA Visualizer (Recursion, DP &amp; Graphs)">
+        <i data-lucide="workflow"></i>
+      </button>
 
       <button id="btn-practice-folders" class="btn-icon btn-toolchain" title="Linked CP Practice Folders (E:\CP Practice)">
         <i data-lucide="folder-git-2"></i>
@@ -399,6 +408,21 @@
           </div>
 
           <div class="editor-tabbar-right">
+            <select id="snippet-select" class="select-compact select-snippet" title="Insert CP Code Snippet at Cursor">
+              <option value="">+ Snippet</option>
+              <option value="fastio">Fast I/O Template</option>
+              <option value="bsearch">Binary Search</option>
+              <option value="bfs_dfs">Graph BFS / DFS</option>
+              <option value="dijkstra">Dijkstra Shortest Path</option>
+              <option value="dsu">DSU (Union-Find)</option>
+              <option value="prefix">2D / 1D Prefix Sum</option>
+            </select>
+
+            <button type="button" id="btn-copy-submit-ext" class="btn-tab-action btn-ext-submit-tab" style="display: none;" title="Save, Copy Code &amp; Open Codeforces/CSES Submit Page">
+              <i data-lucide="send"></i>
+              <span>Copy &amp; Submit</span>
+            </button>
+
             <div class="ref-sub-wrapper">
               <select id="ref-submission-select" class="select-compact select-ref" title="Load included reference submission">
                 <option value="">My Workspace</option>
@@ -1110,7 +1134,13 @@
           <i data-lucide="hard-drive"></i>
           <span>Auto-checked on Accepted (Submit) &bull; Persisted locally</span>
         </span>
-        <button type="button" id="btn-close-checklist-done" class="btn btn-outline-subtle">Done</button>
+        <div class="practice-footer-actions">
+          <button type="button" id="btn-export-solved" class="btn btn-outline-subtle" title="Download ZIP archive of all saved Accepted &amp; checked solutions">
+            <i data-lucide="archive"></i>
+            <span>Export AC (.zip)</span>
+          </button>
+          <button type="button" id="btn-close-checklist-done" class="btn btn-outline-subtle">Done</button>
+        </div>
       </div>
     </div>
   </div>
@@ -1220,6 +1250,52 @@
             <span>Save Statement &amp; Samples</span>
           </button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- AlgoLens Interactive DSA Visualizer Modal -->
+  <div id="visualizer-modal" class="modal-backdrop" style="display: none;">
+    <div class="modal-card modal-card-visualizer">
+      <div class="modal-header">
+        <div class="modal-title">
+          <i data-lucide="workflow"></i>
+          <span>AlgoLens — Interactive Recursion, DP &amp; Graph Visualizer</span>
+        </div>
+        <div class="visualizer-header-actions">
+          <div class="vc-preset-group" role="group" aria-label="Visualizer Mode">
+            <button type="button" class="vc-preset-btn viz-tab-btn" data-viz-tab="recursion">Recursion</button>
+            <button type="button" class="vc-preset-btn viz-tab-btn" data-viz-tab="dp">DP Table</button>
+            <button type="button" class="vc-preset-btn viz-tab-btn" data-viz-tab="graph">Graphs</button>
+          </div>
+          <button type="button" id="btn-open-visualizer-tab" class="btn btn-xs btn-outline-subtle" title="Open Visualizer in Full Browser Tab">
+            <i data-lucide="external-link"></i>
+            <span>New Tab</span>
+          </button>
+          <button id="btn-close-visualizer-modal" class="btn-icon" title="Close">
+            <i data-lucide="x"></i>
+          </button>
+        </div>
+      </div>
+      <div class="visualizer-iframe-wrap">
+        <iframe id="visualizer-iframe" src="about:blank" title="AlgoLens DSA Visualizer"></iframe>
+      </div>
+    </div>
+  </div>
+
+  <!-- Ctrl+K Command & Quick Problem Switcher Palette -->
+  <div id="command-palette-modal" class="modal-backdrop cmd-palette-backdrop" style="display: none;">
+    <div class="modal-card modal-card-cmd" role="dialog" aria-modal="true" aria-label="Quick Command and Problem Switcher">
+      <div class="cmd-search-row">
+        <i data-lucide="search" class="cmd-search-icon"></i>
+        <input type="text" id="cmd-palette-input" class="cmd-palette-input" placeholder="Search problems, contests, ratings (900), tags (graph/dp), or actions..." autocomplete="off">
+        <kbd class="kbd-hint">ESC</kbd>
+      </div>
+      <div id="cmd-palette-results" class="cmd-palette-results"></div>
+      <div class="cmd-palette-footer">
+        <span><kbd class="kbd-hint">&uarr;&darr;</kbd> Navigate</span>
+        <span><kbd class="kbd-hint">Enter</kbd> Jump / Run</span>
+        <span><kbd class="kbd-hint">Ctrl+K</kbd> Toggle</span>
       </div>
     </div>
   </div>

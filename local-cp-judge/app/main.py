@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import io
 import json
 import os
 import random
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from pathlib import Path
 from typing import AsyncGenerator, Optional
 
@@ -2737,6 +2739,92 @@ async def run_stress_test(
 # =====================================================================
 # Static File Mount & Root Route
 # =====================================================================
+
+@app.get("/visualizer")
+def get_visualizer():
+    """Serves AlgoLens interactive Recursion / DP / Graph DSA visualizer."""
+    candidates = [
+        BASE_DIR.parent / "algo_visualizer.html",
+        STATIC_DIR / "algo_visualizer.html",
+    ]
+    for path in candidates:
+        if path.exists() and path.is_file():
+            return FileResponse(path, media_type="text/html")
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="algo_visualizer.html not found.",
+    )
+
+
+@app.get("/api/export/solved-zip")
+def export_solved_solutions_zip(session_id: Optional[str] = Depends(get_session_id)):
+    """Exports all saved AC solutions (and checked contest workspace code) as a ZIP archive."""
+    sid = _sanitize_session_id(session_id)
+    buf = io.BytesIO()
+    exported_entries: list[str] = []
+    written_paths: set[str] = set()
+
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        # 1. Include all persisted AC code snapshots from accepted_code/
+        search_roots = [USER_WORKSPACES_ROOT / sid] if sid else [WORKSPACES_ROOT]
+        for root in search_roots:
+            if not root.exists():
+                continue
+            for acc_dir in root.rglob("accepted_code"):
+                if not acc_dir.is_dir():
+                    continue
+                prob_dir = acc_dir.parent
+                try:
+                    rel_prob = prob_dir.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                for lang_fname in LANG_FILENAMES.values():
+                    src = acc_dir / lang_fname
+                    if src.exists() and src.is_file():
+                        arcname = f"{rel_prob}/{lang_fname}"
+                        if arcname not in written_paths:
+                            zf.write(src, arcname=arcname)
+                            written_paths.add(arcname)
+                            exported_entries.append(arcname)
+
+        # 2. Include workspace files for checklist-checked problems if no accepted_code snapshot existed yet
+        checklist_file = _get_checklist_file(session_id)
+        if checklist_file.exists() and checklist_file.is_file():
+            try:
+                raw_cl = json.loads(checklist_file.read_text(encoding="utf-8", errors="replace"))
+                contests_map = raw_cl.get("contests") if isinstance(raw_cl, dict) else {}
+                if isinstance(contests_map, dict):
+                    for cid, cobj in contests_map.items():
+                        probs_map = cobj.get("problems") if isinstance(cobj, dict) else {}
+                        if not isinstance(probs_map, dict):
+                            continue
+                        for pid, pobj in probs_map.items():
+                            if not isinstance(pobj, dict) or not pobj.get("checked"):
+                                continue
+                            try:
+                                _, ws_dir, _, _ = get_problem_dirs(cid, pid, session_id)
+                            except Exception:
+                                continue
+                            for lang_fname in set(LANG_FILENAMES.values()):
+                                src = ws_dir / lang_fname
+                                arcname = f"{cid}/{pid}/{lang_fname}"
+                                if src.exists() and src.is_file() and src.stat().st_size > 0 and arcname not in written_paths:
+                                    zf.write(src, arcname=arcname)
+                                    written_paths.add(arcname)
+                                    exported_entries.append(arcname)
+            except Exception:
+                pass
+
+        manifest = "Local CP Judge — Exported Solved Solutions\n" + "=" * 48 + "\n"
+        manifest += "\n".join(sorted(exported_entries)) if exported_entries else "No accepted/checked solutions found yet."
+        zf.writestr("MANIFEST.txt", manifest)
+
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="local-cp-judge-solved.zip"'},
+    )
+
 
 @app.get("/")
 def get_index():

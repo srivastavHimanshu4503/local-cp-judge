@@ -288,6 +288,19 @@ const elements = {
   subDetailCodeLabel: document.getElementById("sub-detail-code-label"),
   subDetailCodeText: document.getElementById("sub-detail-code-text"),
   btnLoadSubCode: document.getElementById("btn-load-sub-code"),
+  btnCommandPalette: document.getElementById("btn-command-palette"),
+  btnOpenVisualizer: document.getElementById("btn-open-visualizer"),
+  snippetSelect: document.getElementById("snippet-select"),
+  btnCopySubmitExt: document.getElementById("btn-copy-submit-ext"),
+  btnExportSolved: document.getElementById("btn-export-solved"),
+  visualizerModal: document.getElementById("visualizer-modal"),
+  visualizerIframe: document.getElementById("visualizer-iframe"),
+  btnCloseVisualizerModal: document.getElementById("btn-close-visualizer-modal"),
+  btnOpenVisualizerTab: document.getElementById("btn-open-visualizer-tab"),
+  vizTabBtns: Array.from(document.querySelectorAll("[data-viz-tab]")),
+  commandPaletteModal: document.getElementById("command-palette-modal"),
+  cmdPaletteInput: document.getElementById("cmd-palette-input"),
+  cmdPaletteResults: document.getElementById("cmd-palette-results"),
   btnCopySubCode: document.getElementById("btn-copy-sub-code"),
   btnOpenCeLeft: document.getElementById("btn-open-ce-left"),
   btnOpenDiagLeft: document.getElementById("btn-open-diag-left"),
@@ -3150,6 +3163,10 @@ async function selectProblem(problemId) {
   if (elements.btnOpenImporter) {
     elements.btnOpenImporter.style.display = (problem && problem.is_practice) ? "inline-flex" : "none";
   }
+  if (elements.btnCopySubmitExt) {
+    const extSubmit = problem && (problem.cf_submit_url || problem.external_url);
+    elements.btnCopySubmitExt.style.display = extSubmit ? "inline-flex" : "none";
+  }
   if (elements.lcPracticeSubmitBar) {
     elements.lcPracticeSubmitBar.style.display = "none";
   }
@@ -4956,6 +4973,9 @@ function copyTextSyncFallback(text) {
 function submitPracticeOnExternalJudge() {
   const prob = state.activeProblem;
   if (!prob) return;
+  if (!state.isReferenceMode && state.isDirty) {
+    saveCodeToDisk();
+  }
   const code = getEditorCode();
   const submitUrl = prob.cf_submit_url || prob.external_url;
 
@@ -4971,6 +4991,20 @@ function submitPracticeOnExternalJudge() {
     opened = window.open(submitUrl, "_blank", "noopener");
   }
 
+  if (prob.platform === "codeforces" && state.cfHandle && copied) {
+    state._pendingCfVerifyAt = Date.now();
+    state._pendingCfProblemKey = `${state.activeContestId}/${prob.problem_id}`;
+  }
+
+  if (elements.btnCopySubmitExt && copied) {
+    const span = elements.btnCopySubmitExt.querySelector("span");
+    if (span) {
+      const prev = span.textContent;
+      span.textContent = opened ? "Copied & Opened!" : "Copied!";
+      setTimeout(() => { span.textContent = prev || "Copy & Submit"; }, 1800);
+    }
+  }
+
   if (elements.practiceSubmitMsg) {
     elements.practiceSubmitMsg.style.display = "inline-block";
     if (!submitUrl) {
@@ -4983,10 +5017,199 @@ function submitPracticeOnExternalJudge() {
         : `Popup blocked — open: ${submitUrl}`;
     } else {
       elements.practiceSubmitMsg.textContent = copied
-        ? "Code copied to clipboard & online judge Submit page opened! Paste and submit there, then click Verify CF Verdict."
+        ? "Saved, copied to clipboard & online judge Submit page opened! We'll auto-check CF verdict when you return."
         : "Opened online judge Submit page. Paste your solution and submit there.";
     }
   }
+}
+
+// =====================================================================
+// CP Snippets, AlgoLens DSA Visualizer, Export AC ZIP & Ctrl+K Palette
+// =====================================================================
+
+const CP_SNIPPETS = {
+  fastio: {
+    python: `import sys\ninput = sys.stdin.readline\n\ndef solve():\n    pass\n\nsolve()\n`,
+    cpp: `ios::sync_with_stdio(false);\ncin.tie(nullptr);\n`,
+    java: `BufferedReader br = new BufferedReader(new InputStreamReader(System.in));\nStringTokenizer st;\n`,
+  },
+  bsearch: {
+    python: `lo, hi = 0, n - 1\nans = -1\nwhile lo <= hi:\n    mid = (lo + hi) // 2\n    if check(mid):\n        ans = mid\n        hi = mid - 1\n    else:\n        lo = mid + 1\n`,
+    cpp: `long long lo = 0, hi = 1e9, ans = -1;\nwhile (lo <= hi) {\n    long long mid = lo + (hi - lo) / 2;\n    if (check(mid)) {\n        ans = mid;\n        hi = mid - 1;\n    } else {\n        lo = mid + 1;\n    }\n}\n`,
+    java: `long lo = 0, hi = 1_000_000_000L, ans = -1;\nwhile (lo <= hi) {\n    long mid = lo + (hi - lo) / 2;\n    if (check(mid)) {\n        ans = mid;\n        hi = mid - 1;\n    } else {\n        lo = mid + 1;\n    }\n}\n`,
+  },
+  bfs_dfs: {
+    python: `from collections import deque\n\ndist = [-1] * (n + 1)\nq = deque([start])\ndist[start] = 0\nwhile q:\n    u = q.popleft()\n    for v in adj[u]:\n        if dist[v] == -1:\n            dist[v] = dist[u] + 1\n            q.append(v)\n`,
+    cpp: `vector<int> dist(n + 1, -1);\nqueue<int> q;\ndist[start] = 0;\nq.push(start);\nwhile (!q.empty()) {\n    int u = q.front(); q.pop();\n    for (int v : adj[u]) {\n        if (dist[v] == -1) {\n            dist[v] = dist[u] + 1;\n            q.push(v);\n        }\n    }\n}\n`,
+    java: `int[] dist = new int[n + 1];\nArrays.fill(dist, -1);\nArrayDeque<Integer> q = new ArrayDeque<>();\ndist[start] = 0;\nq.add(start);\nwhile (!q.isEmpty()) {\n    int u = q.poll();\n    for (int v : adj[u]) {\n        if (dist[v] == -1) {\n            dist[v] = dist[u] + 1;\n            q.add(v);\n        }\n    }\n}\n`,
+  },
+  dijkstra: {
+    python: `import heapq\nINF = 10**18\ndist = [INF] * (n + 1)\ndist[start] = 0\npq = [(0, start)]\nwhile pq:\n    d, u = heapq.heappop(pq)\n    if d != dist[u]:\n        continue\n    for v, w in adj[u]:\n        if d + w < dist[v]:\n            dist[v] = d + w\n            heapq.heappush(pq, (dist[v], v))\n`,
+    cpp: `const long long INF = 4e18;\nvector<long long> dist(n + 1, INF);\npriority_queue<pair<long long, int>, vector<pair<long long, int>>, greater<>> pq;\ndist[start] = 0;\npq.push({0, start});\nwhile (!pq.empty()) {\n    auto [d, u] = pq.top(); pq.pop();\n    if (d != dist[u]) continue;\n    for (auto [v, w] : adj[u]) {\n        if (d + w < dist[v]) {\n            dist[v] = d + w;\n            pq.push({dist[v], v});\n        }\n    }\n}\n`,
+    java: `long INF = (long) 4e18;\nlong[] dist = new long[n + 1];\nArrays.fill(dist, INF);\nPriorityQueue<long[]> pq = new PriorityQueue<>(Comparator.comparingLong(a -> a[0]));\ndist[start] = 0;\npq.add(new long[]{0, start});\nwhile (!pq.isEmpty()) {\n    long[] cur = pq.poll();\n    long d = cur[0]; int u = (int) cur[1];\n    if (d != dist[u]) continue;\n    for (int[] e : adj[u]) {\n        if (d + e[1] < dist[e[0]]) {\n            dist[e[0]] = d + e[1];\n            pq.add(new long[]{dist[e[0]], e[0]});\n        }\n    }\n}\n`,
+  },
+  dsu: {
+    python: `class DSU:\n    def __init__(self, n):\n        self.p = list(range(n + 1))\n        self.sz = [1] * (n + 1)\n    def find(self, x):\n        while self.p[x] != x:\n            self.p[x] = self.p[self.p[x]]\n            x = self.p[x]\n        return x\n    def unite(self, a, b):\n        a, b = self.find(a), self.find(b)\n        if a == b:\n            return False\n        if self.sz[a] < self.sz[b]:\n            a, b = b, a\n        self.p[b] = a\n        self.sz[a] += self.sz[b]\n        return True\n`,
+    cpp: `struct DSU {\n    vector<int> p, sz;\n    DSU(int n) : p(n + 1), sz(n + 1, 1) { iota(p.begin(), p.end(), 0); }\n    int find(int x) { return p[x] == x ? x : p[x] = find(p[x]); }\n    bool unite(int a, int b) {\n        a = find(a); b = find(b);\n        if (a == b) return false;\n        if (sz[a] < sz[b]) swap(a, b);\n        p[b] = a; sz[a] += sz[b];\n        return true;\n    }\n};\n`,
+    java: `static class DSU {\n    int[] p, sz;\n    DSU(int n) { p = new int[n + 1]; sz = new int[n + 1]; for (int i = 0; i <= n; i++) { p[i] = i; sz[i] = 1; } }\n    int find(int x) { return p[x] == x ? x : (p[x] = find(p[x])); }\n    boolean unite(int a, int b) {\n        a = find(a); b = find(b);\n        if (a == b) return false;\n        if (sz[a] < sz[b]) { int t = a; a = b; b = t; }\n        p[b] = a; sz[a] += sz[b];\n        return true;\n    }\n}\n`,
+  },
+  prefix: {
+    python: `pref = [0] * (n + 1)\nfor i in range(n):\n    pref[i + 1] = pref[i] + a[i]\n# sum [l, r]: pref[r + 1] - pref[l]\n`,
+    cpp: `vector<long long> pref(n + 1, 0);\nfor (int i = 0; i < n; i++) pref[i + 1] = pref[i] + a[i];\n// sum [l, r]: pref[r + 1] - pref[l]\n`,
+    java: `long[] pref = new long[n + 1];\nfor (int i = 0; i < n; i++) pref[i + 1] = pref[i] + a[i];\n// sum [l, r]: pref[r + 1] - pref[l]\n`,
+  },
+};
+
+function insertCpSnippet(snippetKey) {
+  const pack = CP_SNIPPETS[snippetKey];
+  if (!pack || state.isReferenceMode) return;
+  const lang = normalizeSupportedLang(state.activeLang);
+  const text = pack[lang] || pack.python || "";
+  if (!text) return;
+
+  if (state.monacoEditor) {
+    const selection = state.monacoEditor.getSelection();
+    state.monacoEditor.executeEdits("cp-snippet", [{ range: selection, text, forceMoveMarkers: true }]);
+    state.monacoEditor.focus();
+  } else if (elements.editorFallback) {
+    const ta = elements.editorFallback;
+    const s = ta.selectionStart || 0;
+    const e = ta.selectionEnd || 0;
+    ta.value = ta.value.slice(0, s) + text + ta.value.slice(e);
+    ta.selectionStart = ta.selectionEnd = s + text.length;
+    ta.focus();
+  }
+  state.isDirty = true;
+  if (elements.saveIndicator) {
+    elements.saveIndicator.textContent = "Unsaved";
+    elements.saveIndicator.className = "save-indicator saving";
+  }
+  saveCodeToDisk();
+}
+
+function detectVisualizerCategory() {
+  const text = [
+    state.contestMeta ? state.contestMeta.title : "",
+    state.activeProblem ? state.activeProblem.name : "",
+    state.activeProblem && Array.isArray(state.activeProblem.tags) ? state.activeProblem.tags.join(" ") : "",
+  ].join(" ").toLowerCase();
+  if (/graph|bfs|dfs|dijkstra|tree|network|shortest|path|reshare|loop|bell/.test(text)) return "graph";
+  if (/dp|dynamic|knapsack|coin|subsequence|vacation|alphacode|stone|sep/.test(text)) return "dp";
+  return "recursion";
+}
+
+function setVisualizerCategory(tab) {
+  const clean = tab === "dp" || tab === "graph" ? tab : "recursion";
+  state.activeVisualizerTab = clean;
+  if (elements.vizTabBtns) {
+    elements.vizTabBtns.forEach((b) => b.classList.toggle("active", b.dataset.vizTab === clean));
+  }
+  if (elements.visualizerIframe) {
+    elements.visualizerIframe.src = `/visualizer?tab=${clean}`;
+  }
+}
+
+function openVisualizerModal(tabOverride = null) {
+  if (!elements.visualizerModal) return;
+  const tab = tabOverride || detectVisualizerCategory();
+  setVisualizerCategory(tab);
+  elements.visualizerModal.style.display = "flex";
+  refreshIcons();
+}
+
+function exportSolvedArchive() {
+  window.location.href = `/api/export/solved-zip?session_id=${encodeURIComponent(SESSION_ID)}`;
+}
+
+let _cmdItems = [];
+let _cmdActiveIdx = 0;
+
+function openCommandPalette() {
+  if (!elements.commandPaletteModal || !elements.cmdPaletteInput) return;
+  elements.commandPaletteModal.style.display = "flex";
+  elements.cmdPaletteInput.value = "";
+  _cmdActiveIdx = 0;
+  renderCommandPaletteResults("");
+  refreshIcons();
+  setTimeout(() => elements.cmdPaletteInput.focus(), 10);
+}
+
+function closeCommandPalette() {
+  if (elements.commandPaletteModal) {
+    elements.commandPaletteModal.style.display = "none";
+  }
+}
+
+function buildCommandPaletteItems(query) {
+  const q = (query || "").trim().toLowerCase();
+  const items = [
+    { type: "action", badge: "RUN", title: "Run Sample Test Cases", meta: "Ctrl + '", run: () => startJudging("sample") },
+    { type: "action", badge: "SUB", title: "Submit / Judge All Test Cases", meta: "Ctrl + Enter", run: () => startJudging("all") },
+    { type: "action", badge: "MODE", title: `Switch to ${state.timer.mode === "contest" ? "Practice" : "Virtual Contest"} Mode`, meta: "Mode Toggle", run: () => switchTimerMode() },
+    { type: "action", badge: "ROUND", title: "Open Virtual Contest Standings & Timer", meta: "Standings", run: () => openTimerBreakdownModal() },
+    { type: "action", badge: "VIZ", title: "Open AlgoLens DSA Visualizer (Graphs / DP / Recursion)", meta: "Visualizer", run: () => openVisualizerModal() },
+    { type: "action", badge: "LIST", title: "Open Contest Completion Checklist", meta: "Checklist", run: () => openContestChecklistModal() },
+    { type: "action", badge: "MOCK", title: "Generate Fresh 4-Question Mock Quiz", meta: "Mock Quiz", run: () => generateNewMockQuiz() },
+    { type: "action", badge: "ZIP", title: "Export All Solved Solutions (.zip)", meta: "Backup", run: () => exportSolvedArchive() },
+  ];
+
+  (state.contests || []).forEach((c) => {
+    (c.problems || []).forEach((p) => {
+      const ratingStr = p.rating ? `${p.rating}` : "";
+      const tagsStr = Array.isArray(p.tags) ? p.tags.join(" ") : "";
+      const searchBlob = `${c.title} ${c.contest_id} ${p.short_name} ${p.name} ${ratingStr} ${tagsStr}`.toLowerCase();
+      if (!q || searchBlob.includes(q)) {
+        items.push({
+          type: "problem",
+          badge: `${p.short_name}`,
+          title: `${p.name}`,
+          meta: `${c.title}${p.rating ? ` · ${p.rating}` : ""}`,
+          run: async () => {
+            if (state.activeContestId !== c.contest_id) {
+              await selectContest(c.contest_id, p.problem_id);
+            } else {
+              await selectProblem(p.problem_id);
+            }
+          },
+        });
+      }
+    });
+  });
+
+  const filtered = q
+    ? items.filter((it) => it.type === "problem" || `${it.badge} ${it.title} ${it.meta}`.toLowerCase().includes(q))
+    : items;
+  return filtered.slice(0, 40);
+}
+
+function renderCommandPaletteResults(query) {
+  if (!elements.cmdPaletteResults) return;
+  _cmdItems = buildCommandPaletteItems(query);
+  if (_cmdActiveIdx >= _cmdItems.length) _cmdActiveIdx = Math.max(0, _cmdItems.length - 1);
+  elements.cmdPaletteResults.innerHTML = "";
+
+  if (_cmdItems.length === 0) {
+    elements.cmdPaletteResults.innerHTML = '<div style="padding:18px;text-align:center;color:var(--text-muted);font-size:13px;">No matching problems or commands.</div>';
+    return;
+  }
+
+  _cmdItems.forEach((item, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `cmd-item${idx === _cmdActiveIdx ? " active" : ""}`;
+    btn.innerHTML = `
+      <div class="cmd-item-left">
+        <span class="cmd-item-badge${item.type === "action" ? " is-action" : ""}">${escapeHtml(item.badge)}</span>
+        <span class="cmd-item-title">${escapeHtml(item.title)}</span>
+      </div>
+      <span class="cmd-item-meta">${escapeHtml(item.meta)}</span>
+    `;
+    btn.addEventListener("click", async () => {
+      closeCommandPalette();
+      await item.run();
+    });
+    elements.cmdPaletteResults.appendChild(btn);
+  });
 }
 
 async function runStressVsOriginal() {
@@ -5140,10 +5363,99 @@ function initEventListeners() {
     });
   }
 
-  // Practice Submit Follow-Up Actions
+  // Practice Submit Follow-Up Actions & Always-Available Editor Copy & Submit
   if (elements.btnSubmitExternal) {
     elements.btnSubmitExternal.addEventListener("click", submitPracticeOnExternalJudge);
   }
+  if (elements.btnCopySubmitExt) {
+    elements.btnCopySubmitExt.addEventListener("click", submitPracticeOnExternalJudge);
+  }
+  if (elements.snippetSelect) {
+    elements.snippetSelect.addEventListener("change", (e) => {
+      const key = e.target.value;
+      if (key) {
+        insertCpSnippet(key);
+        e.target.value = "";
+      }
+    });
+  }
+  if (elements.btnExportSolved) {
+    elements.btnExportSolved.addEventListener("click", exportSolvedArchive);
+  }
+  if (elements.btnOpenVisualizer) {
+    elements.btnOpenVisualizer.addEventListener("click", () => openVisualizerModal());
+  }
+  if (elements.btnCloseVisualizerModal && elements.visualizerModal) {
+    elements.btnCloseVisualizerModal.addEventListener("click", () => {
+      elements.visualizerModal.style.display = "none";
+    });
+    elements.visualizerModal.addEventListener("click", (e) => {
+      if (e.target === elements.visualizerModal) {
+        elements.visualizerModal.style.display = "none";
+      }
+    });
+  }
+  if (elements.btnOpenVisualizerTab) {
+    elements.btnOpenVisualizerTab.addEventListener("click", () => {
+      const tab = state.activeVisualizerTab || detectVisualizerCategory();
+      window.open(`/visualizer?tab=${tab}`, "_blank", "noopener");
+    });
+  }
+  if (elements.vizTabBtns && elements.vizTabBtns.length > 0) {
+    elements.vizTabBtns.forEach((btn) => {
+      btn.addEventListener("click", () => setVisualizerCategory(btn.dataset.vizTab || "recursion"));
+    });
+  }
+  if (elements.btnCommandPalette) {
+    elements.btnCommandPalette.addEventListener("click", openCommandPalette);
+  }
+  if (elements.commandPaletteModal) {
+    elements.commandPaletteModal.addEventListener("click", (e) => {
+      if (e.target === elements.commandPaletteModal) closeCommandPalette();
+    });
+  }
+  if (elements.cmdPaletteInput) {
+    elements.cmdPaletteInput.addEventListener("input", (e) => {
+      _cmdActiveIdx = 0;
+      renderCommandPaletteResults(e.target.value);
+    });
+    elements.cmdPaletteInput.addEventListener("keydown", async (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeCommandPalette();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (_cmdItems.length > 0) {
+          _cmdActiveIdx = (_cmdActiveIdx + 1) % _cmdItems.length;
+          renderCommandPaletteResults(elements.cmdPaletteInput.value);
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (_cmdItems.length > 0) {
+          _cmdActiveIdx = (_cmdActiveIdx - 1 + _cmdItems.length) % _cmdItems.length;
+          renderCommandPaletteResults(elements.cmdPaletteInput.value);
+        }
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        const picked = _cmdItems[_cmdActiveIdx];
+        if (picked) {
+          closeCommandPalette();
+          await picked.run();
+        }
+      }
+    });
+  }
+  window.addEventListener("focus", () => {
+    const ts = state._pendingCfVerifyAt;
+    if (!ts || !state.cfHandle) return;
+    const elapsed = Date.now() - ts;
+    if (elapsed >= 6000 && elapsed <= 180000) {
+      state._pendingCfVerifyAt = 0;
+      syncCfVerdicts(state.cfHandle, true);
+    } else if (elapsed > 180000) {
+      state._pendingCfVerifyAt = 0;
+    }
+  });
   if (elements.btnVerifyCfVerdict) {
     elements.btnVerifyCfVerdict.addEventListener("click", () => syncCfVerdicts(null, true));
   }
@@ -5817,6 +6129,19 @@ function initEventListeners() {
       }
     }, { passive: false });
   }
+
+  // Capture-phase Ctrl+K / Cmd+K so Command Palette opens even when Monaco has focus
+  window.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (elements.commandPaletteModal && elements.commandPaletteModal.style.display === "flex") {
+        closeCommandPalette();
+      } else {
+        openCommandPalette();
+      }
+    }
+  }, true);
 
   // Global Keyboard Shortcuts
   document.addEventListener("keydown", (e) => {
