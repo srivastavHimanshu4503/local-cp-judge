@@ -446,3 +446,34 @@ class CfVerdictSyncResponse(BaseModel):
     total_cf_solved_keys: int = Field(default=0)
     matched_problems: list[CfSolvedProblemItem] = Field(default_factory=list)
     message: str = Field(default="")
+
+
+class SubmissionRecord(BaseModel):
+    """Persisted submission run record stored inside the user's isolated workspace."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    timestamp: int
+    kind: str = Field(default="Submission")
+    suite: str = Field(default="all")
+    lang: str = Field(default="python")
+    verdict: str = Field(default="WA")
+    passed: int = Field(default=0)
+    total: int = Field(default=0)
+    maxTimeMs: float = Field(default=0.0)
+    maxMemoryMb: float = Field(default=0.0)
+    compileError: str = Field(default="")
+    results: list[dict[str, Any]] = Field(default_factory=list)
+    code: str = Field(default="")
+    isReference: bool = Field(default=False)
+
+
+class ProblemHistoryResponse(BaseModel):
+    """Complete per-problem persisted submission history and saved AC code snapshots."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    contest_id: str
+    problem_id: str
+    entries: list[SubmissionRecord] = Field(default_factory=list)
+    accepted_code: dict[str, str] = Field(default_factory=dict)
+    accepted_meta: dict[str, dict[str, Any]] = Field(default_factory=dict)

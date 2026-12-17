@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import AsyncGenerator, Optional
@@ -43,6 +44,7 @@ from app.models import (
     OfficialSolutionItem,
     OpenExternalRequest,
     PracticeSettings,
+    ProblemHistoryResponse,
     ProblemMeta,
     ProblemSolutionsResponse,
     ResetWorkspaceRequest,
@@ -50,6 +52,7 @@ from app.models import (
     SampleTestCaseUpdate,
     StressTestRequest,
     StressTestResult,
+    SubmissionRecord,
     SystemStatus,
     Verdict,
 )
@@ -374,6 +377,193 @@ def get_contest_checklist(session_id: Optional[str] = Depends(get_session_id)) -
     except Exception:
         pass
     return ChecklistPayload(contests={}, updated_at=None)
+
+
+_HISTORY_LOCK = threading.Lock()
+
+
+def _get_problem_history_root(
+    contest_id: str,
+    problem_id: str,
+    session_id: Optional[str],
+    prob: Optional[ProblemMeta] = None,
+) -> Path:
+    _, workspace_dir, _, _ = get_problem_dirs(contest_id, problem_id, session_id, prob=prob)
+    return workspace_dir.parent
+
+
+def _load_problem_history_payload(
+    contest_id: str,
+    problem_id: str,
+    session_id: Optional[str],
+    prob: Optional[ProblemMeta] = None,
+) -> ProblemHistoryResponse:
+    root = _get_problem_history_root(contest_id, problem_id, session_id, prob=prob)
+    hist_file = root / "submissions_history.json"
+    acc_dir = root / "accepted_code"
+    acc_meta_file = acc_dir / "accepted_meta.json"
+
+    entries: list[SubmissionRecord] = []
+    if hist_file.exists() and hist_file.is_file():
+        try:
+            raw = json.loads(hist_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, list):
+                for item in raw:
+                    if isinstance(item, dict):
+                        entries.append(SubmissionRecord.model_validate(item))
+        except Exception:
+            entries = []
+
+    accepted_code: dict[str, str] = {}
+    for lang_key, fname in LANG_FILENAMES.items():
+        acc_path = acc_dir / fname
+        if acc_path.exists() and acc_path.is_file():
+            try:
+                text = acc_path.read_text(encoding="utf-8", errors="replace")
+                if text.strip():
+                    accepted_code[lang_key] = text
+            except Exception:
+                pass
+
+    accepted_meta: dict[str, dict] = {}
+    if acc_meta_file.exists() and acc_meta_file.is_file():
+        try:
+            raw_meta = json.loads(acc_meta_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw_meta, dict):
+                accepted_meta = raw_meta
+        except Exception:
+            accepted_meta = {}
+
+    return ProblemHistoryResponse(
+        contest_id=contest_id,
+        problem_id=problem_id,
+        entries=entries,
+        accepted_code=accepted_code,
+        accepted_meta=accepted_meta,
+    )
+
+
+def _record_problem_submission(
+    contest_id: str,
+    problem_id: str,
+    session_id: Optional[str],
+    prob: Optional[ProblemMeta],
+    lang: str,
+    suite: str,
+    verdict: str,
+    passed: int,
+    total: int,
+    max_time_ms: float,
+    max_memory_mb: float,
+    compile_error: str,
+    results: list[dict],
+    source_path: Path,
+    is_reference: bool = False,
+) -> None:
+    if suite not in {"all", "custom"}:
+        return
+    try:
+        code_text = source_path.read_text(encoding="utf-8", errors="replace") if source_path.exists() else ""
+    except Exception:
+        code_text = ""
+
+    kind = "My Tests" if suite == "custom" else "Submission"
+    ts_ms = int(time.time() * 1000)
+    rec = SubmissionRecord(
+        id=f"run_{ts_ms}_{secrets.token_hex(2)}",
+        timestamp=ts_ms,
+        kind=kind,
+        suite=suite,
+        lang=lang,
+        verdict=verdict,
+        passed=passed,
+        total=total,
+        maxTimeMs=round(float(max_time_ms or 0.0), 2),
+        maxMemoryMb=round(float(max_memory_mb or 0.0), 2),
+        compileError=compile_error or "",
+        results=results,
+        code=code_text,
+        isReference=is_reference,
+    )
+
+    with _HISTORY_LOCK:
+        root = _get_problem_history_root(contest_id, problem_id, session_id, prob=prob)
+        root.mkdir(parents=True, exist_ok=True)
+        hist_file = root / "submissions_history.json"
+        existing: list[dict] = []
+        if hist_file.exists() and hist_file.is_file():
+            try:
+                raw = json.loads(hist_file.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw, list):
+                    existing = [x for x in raw if isinstance(x, dict)]
+            except Exception:
+                existing = []
+
+        updated = [rec.model_dump(), *existing][:25]
+        tmp_hist = hist_file.with_suffix(".json.tmp")
+        tmp_hist.write_text(json.dumps(updated, indent=2), encoding="utf-8")
+        tmp_hist.replace(hist_file)
+
+        if verdict == Verdict.AC.value and suite == "all" and not is_reference and code_text.strip() and lang in LANG_FILENAMES:
+            acc_dir = root / "accepted_code"
+            acc_dir.mkdir(parents=True, exist_ok=True)
+            acc_file = acc_dir / LANG_FILENAMES[lang]
+            tmp_acc = acc_file.with_suffix(acc_file.suffix + ".tmp")
+            tmp_acc.write_text(code_text, encoding="utf-8")
+            tmp_acc.replace(acc_file)
+
+            meta_file = acc_dir / "accepted_meta.json"
+            meta_map: dict = {}
+            if meta_file.exists() and meta_file.is_file():
+                try:
+                    raw_m = json.loads(meta_file.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(raw_m, dict):
+                        meta_map = raw_m
+                except Exception:
+                    meta_map = {}
+            meta_map[lang] = {
+                "timestamp": ts_ms,
+                "maxTimeMs": rec.maxTimeMs,
+                "maxMemoryMb": rec.maxMemoryMb,
+                "passed": passed,
+                "total": total,
+            }
+            tmp_meta = meta_file.with_suffix(".json.tmp")
+            tmp_meta.write_text(json.dumps(meta_map, indent=2), encoding="utf-8")
+            tmp_meta.replace(meta_file)
+
+
+@app.get("/api/problems/{contest_id}/{problem_id}/history", response_model=ProblemHistoryResponse)
+def get_problem_history_endpoint(
+    contest_id: str,
+    problem_id: str,
+    session_id: Optional[str] = Depends(get_session_id),
+) -> ProblemHistoryResponse:
+    """Returns persisted submission history and saved AC code snapshots for a problem."""
+    _, prob = get_contest_and_problem(contest_id, problem_id)
+    with _HISTORY_LOCK:
+        return _load_problem_history_payload(contest_id, prob.problem_id, session_id, prob=prob)
+
+
+@app.delete("/api/problems/{contest_id}/{problem_id}/history")
+def clear_problem_history_endpoint(
+    contest_id: str,
+    problem_id: str,
+    include_accepted: bool = Query(default=False),
+    session_id: Optional[str] = Depends(get_session_id),
+):
+    """Clears persisted submission history entries (and optionally saved AC code)."""
+    _, prob = get_contest_and_problem(contest_id, problem_id)
+    with _HISTORY_LOCK:
+        root = _get_problem_history_root(contest_id, prob.problem_id, session_id, prob=prob)
+        hist_file = root / "submissions_history.json"
+        if hist_file.exists():
+            hist_file.unlink()
+        if include_accepted:
+            acc_dir = root / "accepted_code"
+            if acc_dir.exists():
+                shutil.rmtree(acc_dir, ignore_errors=True)
+    return {"status": "cleared", "contest_id": contest_id, "problem_id": prob.problem_id}
 
 
 @app.put("/api/checklist", response_model=ChecklistPayload)
@@ -1524,8 +1714,27 @@ async def stream_judge_execution(
         cfg,
     )
 
-    # 2. If compilation fails, yield compile_error and stop
+    # 2. If compilation fails, persist CE attempt if full/custom run, yield compile_error and stop
     if not compile_res.success:
+        if suite in {"all", "custom"}:
+            await asyncio.to_thread(
+                _record_problem_submission,
+                contest_id,
+                prob.problem_id,
+                session_id,
+                prob,
+                judge_lang,
+                suite,
+                Verdict.CE.value,
+                0,
+                0,
+                compile_res.compile_time_ms,
+                0.0,
+                compile_res.error,
+                [],
+                source_path,
+                bool(ref_submission),
+            )
         error_payload = {
             "verdict": Verdict.CE.value,
             "error": compile_res.error,
@@ -1553,6 +1762,7 @@ async def stream_judge_execution(
     max_time_ms = 0.0
     max_mem_mb = 0.0
     first_failing_verdict: Optional[str] = None
+    recorded_results: list[dict] = []
 
     # 4. Stream test case execution (Parallel or Fail-Fast)
     if not fail_fast and len(test_cases) > 4:
@@ -1585,6 +1795,7 @@ async def stream_judge_execution(
                 if res.memory_mb > max_mem_mb:
                     max_mem_mb = res.memory_mb
 
+                recorded_results.append(res.model_dump())
                 yield f"event: test_result\ndata: {res.model_dump_json()}\n\n"
     else:
         # Sequential execution (enables immediate exit on fail_fast)
@@ -1611,6 +1822,7 @@ async def stream_judge_execution(
             if res.memory_mb > max_mem_mb:
                 max_mem_mb = res.memory_mb
 
+            recorded_results.append(res.model_dump())
             yield f"event: test_result\ndata: {res.model_dump_json()}\n\n"
 
             if fail_fast and res.verdict != Verdict.AC.value:
@@ -1623,6 +1835,26 @@ async def stream_judge_execution(
         overall = Verdict.AC.value
     else:
         overall = first_failing_verdict or Verdict.WA.value
+
+    if suite in {"all", "custom"}:
+        await asyncio.to_thread(
+            _record_problem_submission,
+            contest_id,
+            prob.problem_id,
+            session_id,
+            prob,
+            judge_lang,
+            suite,
+            overall,
+            passed_count,
+            len(test_cases),
+            max_time_ms,
+            max_mem_mb,
+            "",
+            recorded_results,
+            source_path,
+            bool(ref_submission),
+        )
 
     summary = JudgeSummary(
         contest_id=contest_id,

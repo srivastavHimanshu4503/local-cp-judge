@@ -92,6 +92,8 @@ const state = {
   checklistFilter: "all",
   checklistSearch: "",
   submissionHistoryMap: {},
+  acceptedCodeMap: {},
+  acceptedMetaMap: {},
   activeSubmissionId: null,
   activeSubmissionEntry: null,
   lastJudgeSuite: null,
@@ -241,6 +243,8 @@ const elements = {
   resizerCols: document.getElementById("resizer-cols"),
 
   // Left Submissions & Output History
+  subAcceptedBar: document.getElementById("sub-accepted-bar"),
+  subAcceptedPills: document.getElementById("sub-accepted-pills"),
   subEmptyState: document.getElementById("sub-empty-state"),
   subContentWrap: document.getElementById("sub-content-wrap"),
   btnClearSubHistory: document.getElementById("btn-clear-sub-history"),
@@ -1607,6 +1611,138 @@ function openLeftSubmissions(entryId = null) {
   setLeftTab("submissions");
 }
 
+function formatSubLangLabel(lang) {
+  if (lang === "cpp") return "C++ 20";
+  if (lang === "java") return "Java";
+  return "Python";
+}
+
+function getSavedAcceptedMap(contestId = state.activeContestId, problemId = state.activeProblemId) {
+  const pKey = getProblemHistoryKey(contestId, problemId);
+  if (!pKey) return { codeMap: {}, metaMap: {} };
+
+  const serverCode = (state.acceptedCodeMap && state.acceptedCodeMap[pKey]) || {};
+  const serverMeta = (state.acceptedMetaMap && state.acceptedMetaMap[pKey]) || {};
+  const mergedCode = { ...serverCode };
+  const mergedMeta = { ...serverMeta };
+
+  // Fallback to local submission log AC entries if server snapshot hasn't hydrated yet
+  const history = getProblemHistory(contestId, problemId);
+  history.forEach((entry) => {
+    if (entry && entry.verdict === "AC" && entry.suite === "all" && !entry.isReference && entry.code) {
+      const l = entry.lang || "python";
+      if (!mergedCode[l]) {
+        mergedCode[l] = entry.code;
+        mergedMeta[l] = {
+          timestamp: entry.timestamp,
+          maxTimeMs: entry.maxTimeMs,
+          maxMemoryMb: entry.maxMemoryMb,
+          passed: entry.passed,
+          total: entry.total,
+        };
+      }
+    }
+  });
+
+  return { codeMap: mergedCode, metaMap: mergedMeta };
+}
+
+async function restoreAcceptedCodeSnapshot(lang, code) {
+  if (!code) return;
+  const label = formatSubLangLabel(lang);
+  const current = getEditorCode();
+  if (current.trim() && current.trim() !== code.trim()) {
+    if (!confirm(`Restore saved Accepted ${label} solution into your workspace? This replaces your current ${label} editor buffer.`)) {
+      return;
+    }
+  }
+  if (lang && lang !== state.activeLang) {
+    if (elements.langSelect) elements.langSelect.value = lang;
+    state.activeLang = lang;
+  }
+  state.activeRefPath = null;
+  if (elements.refSubmissionSelect) elements.refSubmissionSelect.value = "";
+  await loadActiveCode(true);
+  setEditorCode(code, state.activeLang);
+  await saveCodeToDisk();
+}
+
+function renderSavedAcceptedBar() {
+  if (!elements.subAcceptedBar || !elements.subAcceptedPills) return;
+  const { codeMap, metaMap } = getSavedAcceptedMap();
+  const langs = ["cpp", "python", "java"].filter((l) => Boolean(codeMap[l] && codeMap[l].trim()));
+
+  if (langs.length === 0) {
+    elements.subAcceptedBar.style.display = "none";
+    elements.subAcceptedPills.innerHTML = "";
+    return;
+  }
+
+  elements.subAcceptedBar.style.display = "flex";
+  elements.subAcceptedPills.innerHTML = "";
+  langs.forEach((lang) => {
+    const meta = metaMap[lang] || {};
+    const timeText = typeof meta.maxTimeMs === "number" ? ` · ${meta.maxTimeMs.toFixed(0)} ms` : "";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "sub-accepted-pill";
+    btn.title = `Restore saved Accepted ${formatSubLangLabel(lang)} code to editor`;
+    btn.innerHTML = `
+      <i data-lucide="corner-up-left"></i>
+      <span>Restore AC · ${escapeHtml(formatSubLangLabel(lang))}${escapeHtml(timeText)}</span>
+    `;
+    btn.addEventListener("click", () => restoreAcceptedCodeSnapshot(lang, codeMap[lang]));
+    elements.subAcceptedPills.appendChild(btn);
+  });
+}
+
+async function loadProblemHistoryFromServer(contestId = state.activeContestId, problemId = state.activeProblemId) {
+  if (!contestId || !problemId) return;
+  const pKey = getProblemHistoryKey(contestId, problemId);
+  try {
+    const res = await fetch(`/api/problems/${contestId}/${problemId}/history`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const serverEntries = Array.isArray(data.entries) ? data.entries : [];
+    const localOnly = (state.submissionHistoryMap[pKey] || []).filter(
+      (item) => item && item.suite === "custom_stdin" && !serverEntries.some((se) => se.id === item.id)
+    );
+    const merged = [...serverEntries, ...localOnly]
+      .sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0))
+      .slice(0, 25);
+
+    if (merged.length > 0) {
+      state.submissionHistoryMap[pKey] = merged;
+    } else if (!localOnly.length && state.submissionHistoryMap[pKey]) {
+      // Keep local entries only if server had none yet (offline migration fallback)
+    }
+
+    state.acceptedCodeMap[pKey] = data.accepted_code && typeof data.accepted_code === "object" ? data.accepted_code : {};
+    state.acceptedMetaMap[pKey] = data.accepted_meta && typeof data.accepted_meta === "object" ? data.accepted_meta : {};
+    saveSubmissionHistoryMap();
+
+    // Hydrate solved status badge if persisted AC submission exists on disk
+    const hasAc = Object.keys(state.acceptedCodeMap[pKey]).length > 0 || merged.some((e) => e && e.verdict === "AC" && e.suite === "all");
+    if (hasAc && !state.problemStatuses[problemId]) {
+      state.problemStatuses[problemId] = { verdict: "AC", passed: 1, total: 1 };
+      saveProblemStatusesMap();
+      if (typeof renderProblemSelectorOptions === "function") {
+        renderProblemSelectorOptions();
+      }
+    }
+
+    if (contestId === state.activeContestId && problemId === state.activeProblemId) {
+      updateLeftSubmissionsBadge();
+      if (state.leftTab === "submissions") {
+        renderSubmissionsHistory();
+      } else {
+        renderSavedAcceptedBar();
+        refreshIcons();
+      }
+    }
+  } catch (e) {}
+}
+
 function recordRunHistory({
   contestId = state.activeContestId,
   problemId = state.activeProblemId,
@@ -1622,6 +1758,7 @@ function recordRunHistory({
   results = [],
   customRun = null,
   code = "",
+  isReference = false,
 }) {
   // Sample test case runs belong in Test Verdicts only, never in the Submissions tab
   if (suite === "sample") return null;
@@ -1644,17 +1781,33 @@ function recordRunHistory({
     results: Array.isArray(results) ? results : [],
     customRun: customRun || null,
     code: code || "",
+    isReference: Boolean(isReference),
   };
 
   const prev = Array.isArray(state.submissionHistoryMap[pKey]) ? state.submissionHistoryMap[pKey] : [];
-  state.submissionHistoryMap[pKey] = [entry, ...prev].slice(0, 15);
+  state.submissionHistoryMap[pKey] = [entry, ...prev].slice(0, 25);
   state.activeSubmissionId = entry.id;
   saveSubmissionHistoryMap();
+
+  if (verdict === "AC" && suite === "all" && !isReference && code && code.trim()) {
+    if (!state.acceptedCodeMap[pKey]) state.acceptedCodeMap[pKey] = {};
+    if (!state.acceptedMetaMap[pKey]) state.acceptedMetaMap[pKey] = {};
+    state.acceptedCodeMap[pKey][lang] = code;
+    state.acceptedMetaMap[pKey][lang] = {
+      timestamp: entry.timestamp,
+      maxTimeMs: entry.maxTimeMs,
+      maxMemoryMb: entry.maxMemoryMb,
+      passed,
+      total,
+    };
+  }
 
   if (contestId === state.activeContestId && problemId === state.activeProblemId) {
     updateLeftSubmissionsBadge();
     if (state.leftTab === "submissions") {
       renderSubmissionsHistory();
+    } else {
+      renderSavedAcceptedBar();
     }
   }
   return entry;
@@ -1663,6 +1816,7 @@ function recordRunHistory({
 function renderSubmissionsHistory() {
   const history = getProblemHistory();
   updateLeftSubmissionsBadge();
+  renderSavedAcceptedBar();
 
   if (history.length === 0) {
     if (elements.subEmptyState) elements.subEmptyState.style.display = "flex";
@@ -1684,7 +1838,7 @@ function renderSubmissionsHistory() {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `sub-history-item ${entry.id === state.activeSubmissionId ? "active" : ""}`;
-      const langLabel = entry.lang === "cpp" ? "C++ 20" : (entry.lang === "java" ? "Java" : "Python");
+      const langLabel = formatSubLangLabel(entry.lang);
       const countText = entry.suite === "custom_stdin"
         ? "Stdin"
         : (entry.verdict === "CE" ? "CE" : `${entry.passed}/${entry.total}`);
@@ -1718,7 +1872,7 @@ function selectSubmissionEntry(entry) {
   elements.subDetailView.style.display = "flex";
 
   const verdictName = verdictFullName(entry.verdict);
-  const langLabel = entry.lang === "java" ? "Java" : "Python";
+  const langLabel = formatSubLangLabel(entry.lang);
 
   if (elements.subDetailBanner) {
     const isAc = entry.verdict === "AC";
@@ -3037,9 +3191,12 @@ async function selectProblem(problemId) {
   updateLeftSubmissionsBadge();
   updateTimerDisplay();
 
-  // Load code from disk (force=true ensures freshly selected problem replaces prior editor buffer)
+  // Load code from disk & hydrate backend submission history / saved AC snapshots
   state.isDirty = false;
-  await loadActiveCode(true);
+  await Promise.all([
+    loadActiveCode(true),
+    loadProblemHistoryFromServer(state.activeContestId, state.activeProblemId),
+  ]);
 }
 
 function populateStressRefSelector(refSubs) {
@@ -3258,6 +3415,7 @@ async function startJudging(suite) {
   const runProblemId = state.activeProblemId;
   const runLang = state.activeLang;
   const runCodeSnapshot = getEditorCode();
+  const runIsRef = Boolean(state.activeRefPath);
   const runKind = suite === "all" ? "Submission" : (suite === "custom" ? "My Tests" : "Samples");
 
   if (suite === "all" && state.timer.mode === "contest" && !state.timer.isRunning && runContestId) {
@@ -3310,6 +3468,7 @@ async function startJudging(suite) {
         total: 0,
         compileError: data.error,
         code: runCodeSnapshot,
+        isReference: runIsRef,
       });
       if (suite === "all" && recorded) {
         openLeftSubmissions(recorded.id);
@@ -3373,6 +3532,7 @@ async function startJudging(suite) {
         maxMemoryMb: summary.max_memory_mb,
         results: state.testResults.slice(),
         code: runCodeSnapshot,
+        isReference: runIsRef,
       });
       if (executedSuite === "all" && recorded && !(state.activeProblem && state.activeProblem.is_practice)) {
         openLeftSubmissions(recorded.id);
@@ -4369,6 +4529,12 @@ async function generateNewMockQuiz() {
         delete state.submissionHistoryMap[k];
       }
     });
+    Object.keys(state.acceptedCodeMap).forEach((k) => {
+      if (k.startsWith("mock-quiz/")) {
+        delete state.acceptedCodeMap[k];
+        delete state.acceptedMetaMap[k];
+      }
+    });
     saveSubmissionHistoryMap();
     delete state.checklist.contests["mock-quiz"];
     saveChecklist({ syncServer: true });
@@ -5333,14 +5499,19 @@ function initEventListeners() {
     });
   }
   if (elements.btnClearSubHistory) {
-    elements.btnClearSubHistory.addEventListener("click", () => {
+    elements.btnClearSubHistory.addEventListener("click", async () => {
       const pKey = getProblemHistoryKey();
       if (!pKey) return;
+      const cid = state.activeContestId;
+      const pid = state.activeProblemId;
       delete state.submissionHistoryMap[pKey];
       state.activeSubmissionId = null;
       state.activeSubmissionEntry = null;
       saveSubmissionHistoryMap();
       renderSubmissionsHistory();
+      try {
+        await fetch(`/api/problems/${cid}/${pid}/history`, { method: "DELETE" });
+      } catch (e) {}
     });
   }
   if (elements.btnOpenCeLeft) {
