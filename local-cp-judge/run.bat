@@ -1,7 +1,7 @@
 @echo off
 setlocal enabledelayedexpansion
 
-:: Switch to the directory containing this batch file
+:: Switch to the directory containing this batch file (local-cp-judge\)
 cd /d "%~dp0"
 
 echo =====================================================================
@@ -38,7 +38,16 @@ if not exist ".venv\Scripts\python.exe" (
     echo [INFO] Environment setup completed successfully.
 )
 
-:: Launch the default browser and start the web server
+:: Extract & initialize all contest archives (samples, hidden tests, statements, starter templates)
+if exist "..\bootstrap_contests.py" (
+    echo [INFO] Verifying & preparing contest archives...
+    .venv\Scripts\python.exe ..\bootstrap_contests.py
+    if errorlevel 1 (
+        echo [WARN] Contest bootstrap reported an issue. Continuing startup...
+    )
+)
+
+:: Launch the default browser after contest archives are ready
 echo [INFO] Starting Local CP Judge on http://127.0.0.1:8080 ...
 start "" "http://127.0.0.1:8080"
 

@@ -592,10 +592,10 @@ NEGATIVE CYCLE
 }
 
 
-def populate_15oct_statements(workspaces_root: Path | None = None) -> int:
-    """Writes statement.html & problem.md into 15oct-contest problems and refreshes metadata."""
+def populate_15oct_statements(workspaces_root: Path | None = None, templates_dir: Path | None = None) -> int:
+    """Writes statement.html & problem.md into 15oct-contest problems and refreshes metadata if updated."""
     ws = workspaces_root or (APP_ROOT / "workspaces")
-    templates_dir = ws.parent / "templates"
+    tpl_dir = templates_dir or (ws.parent / "templates" if (ws.parent / "templates").exists() else APP_ROOT / "templates")
     contest_dir = ws / "15oct-contest"
     if not contest_dir.exists():
         return 0
@@ -613,7 +613,8 @@ def populate_15oct_statements(workspaces_root: Path | None = None) -> int:
         if not md_path.exists():
             md_path.write_text(md_text, encoding="utf-8")
 
-    parse_contest_dir(contest_dir, templates_dir, contest_id="15oct-contest")
+    if updated > 0 or not (contest_dir / "contest_meta.json").exists():
+        parse_contest_dir(contest_dir, tpl_dir, contest_id="15oct-contest")
     return updated
 
 

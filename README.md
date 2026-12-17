@@ -1,33 +1,44 @@
-# Local CP Judge & DSA Workspace
+# Local CP Judge & LeetCode-Style Practice Workspace
 
-A standalone local competitive programming web judge and workspace manager for DOMjudge / ICPC contest archives (`Python 3`, `Java`), styled with an Obsidian Dark IDE interface.
+A standalone local competitive programming web judge and workspace manager for DOMjudge / ICPC contest archives and local CP practice folders (`Python 3`, `C++ 20`, `Java`), styled after a LeetCode dark coding practice session.
 
-## Features
-* **Obsidian Dark Workspace:** Monaco Editor with a language dropdown (`Python 3 (solution.py)`, `Java (Main.java)`), problem-specific starter templates (including `10Sep` and `17Sep` DP contests), side-by-side Visual Diff Inspector, and `< 1024px` responsive layout.
-* **Chronological Contest Flow & Mockup Quiz:** Contests ordered chronologically (`10Sep` through `25Nov`) with `Prev` / `Next` problem buttons, centered `Run` / `Submit` controls, per-contest and per-question timers, and a **Mock Quiz** generator (`Mock` button / `POST /api/contests/mock-quiz`) that builds a fresh 4-question (`A`/`B`/`C`/`D`) mixed quiz across distinct contests.
-* **Unified Dark Markdown Statements + PDF Toggle:** All 9 contests (`36` problems) render with unified Obsidian Dark Markdown styling by default, with a `View PDF` / `Dark Markdown` toggle on PDF-backed contests (`15Oct`, `22Oct`, `24Oct Makeup`, `29Oct`).
-* **Left `Description | Submissions` Panel:** Per-problem run/submission history storing full untruncated `stderr` tracebacks, per-testcase I/O inspection, and 1-click code restore.
-* **Editable Sample Test Cases Only:** Edit sample inputs and expected outputs per session in the **Sample Cases** tab (or via **Edit Sample** in **Test Verdicts**) with **Reset Case** / **Reset All**. Secret test cases remain locked; **Run Samples** (`Ctrl + '`) runs edited samples while **Judge All** (`Ctrl + Enter`) runs official contest tests.
-* **Custom Input & Differential Stress Tester:** Ad-hoc stdin execution, `My Saved Testcases`, and brute-force differential fuzzing.
-* **Per-User Workspace Isolation:** Each browser receives an isolated `session_id` (`X-Session-Id` / cookie / query param) storing its own code, `.build/` artifacts, custom testcases, and sample overrides under `local-cp-judge/user_workspaces/`.
-* **Keyboard Shortcuts:** `Ctrl + '` runs sample tests; `Ctrl + Enter` judges all tests; `Ctrl + S` saves to disk (or saves the active sample when focused in the Sample editor); `Alt + Z` toggles word wrap; `Ctrl + B` toggles the left panel.
+## Repository Structure
+
+```text
+.
+├── run.bat                        # 1-click Windows launcher (setup + extract contests + start server)
+├── bootstrap_contests.py          # Extracts contests/*.zip + applies statements & starter templates
+├── populate_15oct_statements.py   # Formatted HTML/Markdown statements for 15oct-contest
+├── contests/                      # Included contest archives (.zip) with sample & secret test cases
+└── local-cp-judge/                # FastAPI backend, Monaco + LeetCode Dark frontend, templates & workspaces
+    ├── app/                       # FastAPI server, runner, comparator, DOMjudge parser, CP practice registry
+    ├── static/                    # Frontend HTML / CSS / JS
+    ├── templates/                 # Global starter templates (Python / C++ / Java)
+    ├── contest_templates/         # Problem-specific starter templates for extracted contests
+    ├── workspaces/                # Tracked starter contests (10sep, 17sep) + extracted contest dirs
+    └── run.bat                    # Core Windows launcher
+```
 
 ## Quick Start (Windows)
-1. Extract all included contest `.zip` archives and materialize `15oct-contest` statements into `local-cp-judge/workspaces/`:
+
+1. Clone this repository:
    ```bash
-   python bootstrap_contests.py
-   ```
-2. Launch Local CP Judge:
-   ```bash
+   git clone https://github.com/srivastavHimanshu4503/local-cp-judge.git
    cd local-cp-judge
-   run.bat
    ```
-   This sets up `.venv`, installs dependencies from `local-cp-judge/requirements.txt`, and opens `http://127.0.0.1:8080`.
+2. Double-click **`run.bat`** (or run `run.bat` from terminal).
+   It automatically:
+   - Creates `local-cp-judge/.venv` and installs dependencies (`requirements.txt`).
+   - Extracts all 7 `.zip` contest archives in `contests/` into `local-cp-judge/workspaces/` with **sample + hidden (secret) test cases**, **formatted problem statements**, **starter templates**, and the **Mock Quiz**.
+   - Opens [http://127.0.0.1:8080](http://127.0.0.1:8080) in your browser.
+
+## Features
+* **LeetCode Dark Floating Card Workspace:** Resizable split cards for Description/Submissions/Solutions, Monaco Code Editor (`Python 3`, `C++ 20`, `Java`), and Test Result / Testcase / Custom Input / Stress Tester.
+* **Sample & Secret Judging:** Edit sample testcases per session; **Run** (`Ctrl + '`) tests samples while **Submit** (`Ctrl + Enter`) runs all sample + hidden test cases with streaming verdicts, diffs, and memory/runtime tracking.
+* **Local CP Practice Folders (`E:\CP Practice`):** Read-only copy-on-edit support for Codeforces / CSES folders with `.cph` test cases, open CSES statement scraping, 1-click Codeforces Bookmarklet/Paste importer, and CF handle verdict sync.
 
 ## Verification
-From `local-cp-judge/` using its `.venv`:
+From `local-cp-judge/`:
 ```bash
-.venv\Scripts\python.exe verify_contest.py
 .venv\Scripts\python.exe test_api.py
-.venv\Scripts\python.exe verify_advanced_features.py
 ```

@@ -23,7 +23,7 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _get(base_url: str, path: str, headers: dict[str, str] | None = None, timeout: int = 20) -> tuple[int, str, bytes]:
+def _get(base_url: str, path: str, headers: dict[str, str] | None = None, timeout: int = 45) -> tuple[int, str, bytes]:
     req = urllib.request.Request(base_url + path, headers=headers or {})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
