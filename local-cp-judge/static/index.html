@@ -12,16 +12,135 @@
   <script src="https://unpkg.com/lucide@latest"></script>
   <!-- Monaco Editor Loader -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs/loader.min.js"></script>
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("localcp_active_theme");
+        if (t) document.documentElement.setAttribute("data-theme", t);
+        var hasSession = localStorage.getItem("localcp_guest_entered") === "1" || localStorage.getItem("localcp_auth_hint") === "1";
+        if (!hasSession) document.documentElement.setAttribute("data-landing", "1");
+      } catch (e) {}
+    })();
+  </script>
 </head>
 <body>
+  <!-- Landing Page & Local Authentication View -->
+  <section id="landing-view" class="landing-view" aria-label="Welcome to Local CP Judge">
+    <div class="landing-inner">
+      <div class="landing-hero">
+        <div class="landing-brand-row">
+          <span class="brand-logo lc-brand-emblem" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+              <rect x="2" y="2" width="20" height="20" rx="6" fill="rgba(255,161,22,0.14)" stroke="#FFA116" stroke-width="1.6"/>
+              <path d="M9.5 8.5L6.5 12L9.5 15.5" stroke="#FFA116" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M14.5 8.5L17.5 12L14.5 15.5" stroke="#FAFAFA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <span class="landing-badge">Offline ICPC &amp; Codeforces Judge</span>
+        </div>
+
+        <h1 class="landing-title">Your Personal Competitive Programming Studio.</h1>
+        <p class="landing-subtitle">
+          Solve DOMjudge &amp; ICPC contest archives with sample + secret testcases, run virtual contests with ICPC penalties, sync Codeforces/CSES practice folders, and save every workspace &amp; accepted solution per user account.
+        </p>
+
+        <div class="landing-stats-row">
+          <div class="landing-stat-pill"><strong id="landing-stat-contests">10</strong> Contests</div>
+          <div class="landing-stat-pill"><strong id="landing-stat-problems">40</strong> Problems</div>
+          <div class="landing-stat-pill"><strong>770+</strong> Sample &amp; Secret Tests</div>
+          <div class="landing-stat-pill"><strong>C++20 / Py3 / Java</strong></div>
+        </div>
+
+        <div class="landing-features-grid">
+          <div class="landing-feature-card">
+            <i data-lucide="user-check"></i>
+            <div>
+              <strong>Saved Per-User State</strong>
+              <span>Code, AC backups, history, checklists, virtual round standings, themes &amp; layout persist per account.</span>
+            </div>
+          </div>
+          <div class="landing-feature-card">
+            <i data-lucide="trophy"></i>
+            <div>
+              <strong>Virtual Contest Simulator</strong>
+              <span>Configurable contest clock, +20m ICPC wrong-attempt penalties, live matrix &amp; upsolve unlock.</span>
+            </div>
+          </div>
+          <div class="landing-feature-card">
+            <i data-lucide="palette"></i>
+            <div>
+              <strong>Curated IDE Themes</strong>
+              <span>Switch between LeetCode Dark, Midnight Navy, Catppuccin, GitHub Dark &amp; Clean Light.</span>
+            </div>
+          </div>
+          <div class="landing-feature-card">
+            <i data-lucide="columns-3"></i>
+            <div>
+              <strong>Drag-Drop Dockable Sidebar</strong>
+              <span>Dock the navigator Left/Right, drag-swap Statement &amp; Editor panes, or drop .zip/.cpp/.in files directly.</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="landing-auth-wrap">
+        <div class="auth-card">
+          <div class="auth-tabs" role="tablist">
+            <button type="button" id="btn-auth-tab-login" class="auth-tab-btn active" data-auth-mode="login">Sign In</button>
+            <button type="button" id="btn-auth-tab-signup" class="auth-tab-btn" data-auth-mode="signup">Create Account</button>
+          </div>
+
+          <form id="auth-form" class="auth-form" novalidate>
+            <div class="auth-field" id="auth-display-wrap" style="display: none;">
+              <label for="auth-display-name">Display Name (optional)</label>
+              <input type="text" id="auth-display-name" placeholder="e.g. Himanshu" autocomplete="name">
+            </div>
+            <div class="auth-field">
+              <label for="auth-username">Username</label>
+              <input type="text" id="auth-username" placeholder="3-32 chars (letters, numbers, _ . -)" autocomplete="username" required>
+            </div>
+            <div class="auth-field">
+              <label for="auth-password">Password</label>
+              <input type="password" id="auth-password" placeholder="At least 4 characters" autocomplete="current-password" required>
+            </div>
+
+            <label id="auth-migrate-wrap" class="auth-migrate-check" style="display: none;">
+              <input type="checkbox" id="chk-migrate-guest" checked>
+              <span>Import my current Guest workspaces, timers &amp; checklist into this account</span>
+            </label>
+
+            <div id="auth-error-box" class="auth-error-box" style="display: none;"></div>
+
+            <button type="submit" id="btn-auth-submit" class="btn btn-judge-all auth-submit-btn">
+              <i data-lucide="log-in"></i>
+              <span id="auth-submit-label">Sign In &amp; Open Workspace</span>
+            </button>
+          </form>
+
+          <div class="auth-divider"><span>or</span></div>
+
+          <button type="button" id="btn-continue-guest" class="btn btn-outline-subtle auth-guest-btn">
+            <i data-lucide="compass"></i>
+            <span>Continue as Guest</span>
+          </button>
+          <p class="auth-footnote">All accounts &amp; workspaces are stored locally on your machine (`user_workspaces/.auth.db`) — zero internet required.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- Slim LeetCode-Inspired Top Navigation Bar (52px) -->
   <header class="topbar">
     <div class="topbar-left">
-      <button id="btn-toggle-sidebar" class="btn-icon btn-sidebar-toggle active" title="Toggle Left Panel (Ctrl+B)">
+      <button id="btn-toggle-nav-sidebar" class="btn-icon btn-sidebar-toggle active" title="Toggle Drag-Drop Problem Sidebar (Ctrl+\)">
+        <i data-lucide="columns-2"></i>
+      </button>
+
+      <button id="btn-toggle-sidebar" class="btn-icon btn-sidebar-toggle active" title="Toggle Problem Description Panel (Ctrl+B)">
         <i data-lucide="panel-left"></i>
       </button>
 
-      <div class="brand">
+      <div class="brand" id="btn-brand-landing" title="Open Welcome Landing Page" style="cursor: pointer;">
         <span class="brand-logo lc-brand-emblem" aria-hidden="true">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
             <rect x="2" y="2" width="20" height="20" rx="6" fill="rgba(255,161,22,0.14)" stroke="#FFA116" stroke-width="1.6"/>
@@ -121,6 +240,10 @@
         </button>
       </div>
 
+      <button id="btn-theme-picker" class="btn-icon btn-toolchain" title="Choose IDE &amp; Page Theme">
+        <i data-lucide="palette"></i>
+      </button>
+
       <button id="btn-open-visualizer" class="btn-icon btn-toolchain" title="Open AlgoLens DSA Visualizer (Recursion, DP &amp; Graphs)">
         <i data-lucide="workflow"></i>
       </button>
@@ -139,6 +262,11 @@
         <i data-lucide="cpu"></i>
         <span id="toolchain-summary-text" class="sr-only">Toolchains</span>
       </button>
+
+      <button type="button" id="btn-user-account" class="user-account-pill" title="Account, Saved State &amp; Sign Out">
+        <span id="user-avatar-initial" class="user-avatar-initial">G</span>
+        <span id="user-account-label" class="user-account-label">Guest</span>
+      </button>
     </div>
   </header>
 
@@ -149,10 +277,49 @@
   </div>
 
   <!-- Main Obsidian Split Workspace -->
-  <main class="workspace-layout">
-    <!-- Left Pane: Problem Description & Submission History -->
+  <main id="workspace-layout" class="workspace-layout" data-sidebar-dock="left" data-swap-panes="false">
+    <!-- Left / Right Dock Drop Zones while dragging Sidebar -->
+    <div id="dock-drop-left" class="dock-drop-zone dock-drop-left" style="display: none;">
+      <div class="dock-drop-label"><i data-lucide="panel-left"></i> Dock Sidebar Left</div>
+    </div>
+    <div id="dock-drop-right" class="dock-drop-zone dock-drop-right" style="display: none;">
+      <div class="dock-drop-label"><i data-lucide="panel-right"></i> Dock Sidebar Right</div>
+    </div>
+
+    <!-- Drag-Drop Problem & Contest Navigator Sidebar -->
+    <aside id="pane-sidebar" class="pane pane-sidebar" aria-label="Problem Navigator Sidebar">
+      <div id="sidebar-drag-handle" class="sidebar-header" draggable="true" title="Drag sidebar to Left or Right dock edge">
+        <div class="sidebar-header-title">
+          <i data-lucide="grip-vertical" class="drag-grip-icon"></i>
+          <span>Navigator</span>
+        </div>
+        <div class="sidebar-header-actions">
+          <button type="button" id="btn-sidebar-swap-dock" class="btn-icon btn-tiny" title="Dock Sidebar to Opposite Side">
+            <i data-lucide="arrow-left-right"></i>
+          </button>
+          <button type="button" id="btn-close-nav-sidebar" class="btn-icon btn-tiny" title="Hide Sidebar (Ctrl+\)">
+            <i data-lucide="x"></i>
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-filter-box">
+        <input type="text" id="sidebar-filter-input" class="sidebar-filter-input" placeholder="Filter questions..." autocomplete="off">
+      </div>
+
+      <div id="sidebar-problem-list" class="sidebar-problem-list"></div>
+
+      <div id="sidebar-dropzone" class="sidebar-dropzone" title="Drop a .zip contest, .cpp/.py/.java solution, or .in testcase">
+        <i data-lucide="upload-cloud"></i>
+        <span>Drop <code>.zip</code>, <code>.cpp/.py/.java</code>, or <code>.in</code></span>
+      </div>
+    </aside>
+
+    <div id="resizer-sidebar" class="pane-resizer resizer-col resizer-sidebar" title="Drag to resize Problem Navigator Sidebar"></div>
+
+    <!-- Problem Description & Submission History Pane -->
     <section id="pane-pdf" class="pane pane-pdf pane-statement">
-      <div class="statement-header">
+      <div class="statement-header" id="statement-drag-header" draggable="true" title="Drag header onto Editor pane to swap Left/Right sides">
         <div class="console-tabs left-pane-tabs" id="left-pane-tabs" role="tablist" aria-label="Problem Sections">
           <button type="button" class="view-tab left-tab active" data-left-tab="description" role="tab" aria-selected="true">
             <i data-lucide="file-text" class="tab-icon-desc"></i>
@@ -179,6 +346,9 @@
           </button>
           <button id="btn-open-pdf-ext" class="btn-icon btn-tiny" title="Open Statement in New Tab">
             <i data-lucide="external-link"></i>
+          </button>
+          <button id="btn-swap-panes" class="btn-icon btn-tiny" title="Swap Statement and Code Editor Sides">
+            <i data-lucide="arrow-left-right"></i>
           </button>
           <button id="btn-collapse-sidebar" class="btn-icon btn-tiny" title="Hide Left Panel (Ctrl+B)">
             <i data-lucide="panel-left-close"></i>
@@ -391,7 +561,7 @@
       <!-- Upper Section: Consolidated Code Editor -->
       <section id="pane-editor" class="pane pane-editor">
         <!-- Unified LeetCode Code Header Bar -->
-        <div class="editor-tabbar">
+        <div class="editor-tabbar" id="editor-drag-header" draggable="true" title="Drag header onto Problem Statement to swap Left/Right sides">
           <div class="editor-tabbar-left">
             <div class="lc-code-badge">
               <i data-lucide="code-2" class="lc-code-badge-icon"></i>
@@ -1296,6 +1466,56 @@
         <span><kbd class="kbd-hint">&uarr;&darr;</kbd> Navigate</span>
         <span><kbd class="kbd-hint">Enter</kbd> Jump / Run</span>
         <span><kbd class="kbd-hint">Ctrl+K</kbd> Toggle</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Theme Selection Gallery Modal -->
+  <div id="theme-modal" class="modal-backdrop" style="display: none;">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div class="modal-title">
+          <i data-lucide="palette"></i>
+          <span>Select Workspace &amp; Editor Theme</span>
+        </div>
+        <button id="btn-close-theme-modal" class="btn-icon" title="Close">
+          <i data-lucide="x"></i>
+        </button>
+      </div>
+      <div class="modal-body modal-body-tall">
+        <div id="theme-gallery-grid" class="theme-gallery-grid"></div>
+      </div>
+      <div class="modal-footer">
+        <span class="checklist-persist-note">Theme &amp; Monaco highlighting save automatically per user account.</span>
+        <button type="button" id="btn-close-theme-done" class="btn btn-outline-subtle">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- User Account Profile / Switch / Logout Modal -->
+  <div id="account-modal" class="modal-backdrop" style="display: none;">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-title">
+          <i data-lucide="user-circle"></i>
+          <span id="account-modal-title">Account &amp; Saved State</span>
+        </div>
+        <button id="btn-close-account-modal" class="btn-icon" title="Close">
+          <i data-lucide="x"></i>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div id="account-profile-card" class="account-profile-card"></div>
+      </div>
+      <div class="modal-footer checklist-modal-footer">
+        <button type="button" id="btn-account-switch-landing" class="btn btn-outline-subtle">
+          <i data-lucide="home"></i>
+          <span>Open Landing / Sign In</span>
+        </button>
+        <button type="button" id="btn-account-logout" class="btn btn-outline-subtle btn-danger-outline" style="display: none;">
+          <i data-lucide="log-out"></i>
+          <span>Sign Out</span>
+        </button>
       </div>
     </div>
   </div>

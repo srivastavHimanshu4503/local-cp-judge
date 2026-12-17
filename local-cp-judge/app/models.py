@@ -477,3 +477,44 @@ class ProblemHistoryResponse(BaseModel):
     entries: list[SubmissionRecord] = Field(default_factory=list)
     accepted_code: dict[str, str] = Field(default_factory=dict)
     accepted_meta: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+class AuthSignupRequest(BaseModel):
+    username: str
+    password: str
+    display_name: str = Field(default="")
+    migrate_guest_session_id: Optional[str] = Field(default=None)
+    initial_state: Optional[dict[str, Any]] = Field(default=None)
+
+
+class AuthLoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class AuthUserInfo(BaseModel):
+    user_id: str
+    username: str
+    display_name: str
+    created_at: int = 0
+    last_login_at: int = 0
+    accepted_problems: int = 0
+    submissions_count: int = 0
+
+
+class AuthStatusResponse(BaseModel):
+    authenticated: bool = False
+    user: Optional[AuthUserInfo] = None
+    effective_scope_id: Optional[str] = None
+    migrated_guest_data: bool = False
+    user_state: dict[str, Any] = Field(default_factory=dict)
+
+
+class UserStatePayload(BaseModel):
+    theme: Optional[str] = None
+    layout: Optional[dict[str, Any]] = None
+    timers: Optional[dict[str, Any]] = None
+    problem_statuses: Optional[dict[str, Any]] = None
+    preferences: Optional[dict[str, Any]] = None
+    cf_handle: Optional[str] = None
+    updated_at: Optional[int] = None

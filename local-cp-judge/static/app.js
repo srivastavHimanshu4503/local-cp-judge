@@ -38,14 +38,20 @@ function getOrCreateSessionId() {
 
 const SESSION_ID = getOrCreateSessionId();
 
-// Attach X-Session-Id to all same-origin /api/ requests so every browser has an isolated workspace
+function getActiveScopeKey() {
+  return (typeof state !== "undefined" && state.authUser && state.authUser.user_id)
+    ? state.authUser.user_id
+    : SESSION_ID;
+}
+
+// Attach X-Session-Id to all same-origin /api/ requests so every guest or signed-in user has an isolated workspace
 const _origFetch = window.fetch.bind(window);
 window.fetch = function (input, init = {}) {
   const urlStr = typeof input === "string" ? input : (input && input.url ? input.url : "");
   if (urlStr.startsWith("/api/")) {
     const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
     if (!headers.has("X-Session-Id")) {
-      headers.set("X-Session-Id", SESSION_ID);
+      headers.set("X-Session-Id", getActiveScopeKey());
     }
     init = { ...init, headers };
   }
@@ -53,6 +59,16 @@ window.fetch = function (input, init = {}) {
 };
 
 const state = {
+  authUser: null,
+  theme: "leetcode-dark",
+  layout: {
+    navSidebarOpen: true,
+    sidebarDock: "left",
+    sidebarWidth: 245,
+    statementWidth: null,
+    swapPanes: false,
+  },
+  allProblemStatuses: {},
   contests: [],
   activeContestId: null,
   contestMeta: null,
@@ -134,9 +150,57 @@ const elements = {
   btnToolchainStatus: document.getElementById("btn-toolchain-status"),
   toolchainSummaryText: document.getElementById("toolchain-summary-text"),
 
-  // Sidebar Controls
+  // Sidebar Controls & Drag-Drop Layout
+  btnToggleNavSidebar: document.getElementById("btn-toggle-nav-sidebar"),
+  btnCloseNavSidebar: document.getElementById("btn-close-nav-sidebar"),
+  btnSidebarSwapDock: document.getElementById("btn-sidebar-swap-dock"),
+  btnSwapPanes: document.getElementById("btn-swap-panes"),
+  workspaceLayout: document.getElementById("workspace-layout"),
+  paneSidebar: document.getElementById("pane-sidebar"),
+  resizerSidebar: document.getElementById("resizer-sidebar"),
+  sidebarDragHandle: document.getElementById("sidebar-drag-handle"),
+  sidebarFilterInput: document.getElementById("sidebar-filter-input"),
+  sidebarProblemList: document.getElementById("sidebar-problem-list"),
+  sidebarDropzone: document.getElementById("sidebar-dropzone"),
+  dockDropLeft: document.getElementById("dock-drop-left"),
+  dockDropRight: document.getElementById("dock-drop-right"),
+  statementDragHeader: document.getElementById("statement-drag-header"),
+  editorDragHeader: document.getElementById("editor-drag-header"),
   btnToggleSidebar: document.getElementById("btn-toggle-sidebar"),
   btnCollapseSidebar: document.getElementById("btn-collapse-sidebar"),
+
+  // Landing Page, Authentication & Theme Picker
+  landingView: document.getElementById("landing-view"),
+  btnBrandLanding: document.getElementById("btn-brand-landing"),
+  landingStatContests: document.getElementById("landing-stat-contests"),
+  landingStatProblems: document.getElementById("landing-stat-problems"),
+  btnAuthTabLogin: document.getElementById("btn-auth-tab-login"),
+  btnAuthTabSignup: document.getElementById("btn-auth-tab-signup"),
+  authForm: document.getElementById("auth-form"),
+  authDisplayWrap: document.getElementById("auth-display-wrap"),
+  authDisplayName: document.getElementById("auth-display-name"),
+  authUsername: document.getElementById("auth-username"),
+  authPassword: document.getElementById("auth-password"),
+  authMigrateWrap: document.getElementById("auth-migrate-wrap"),
+  chkMigrateGuest: document.getElementById("chk-migrate-guest"),
+  authErrorBox: document.getElementById("auth-error-box"),
+  btnAuthSubmit: document.getElementById("btn-auth-submit"),
+  authSubmitLabel: document.getElementById("auth-submit-label"),
+  btnContinueGuest: document.getElementById("btn-continue-guest"),
+  btnThemePicker: document.getElementById("btn-theme-picker"),
+  themeModal: document.getElementById("theme-modal"),
+  btnCloseThemeModal: document.getElementById("btn-close-theme-modal"),
+  btnCloseThemeDone: document.getElementById("btn-close-theme-done"),
+  themeGalleryGrid: document.getElementById("theme-gallery-grid"),
+  btnUserAccount: document.getElementById("btn-user-account"),
+  userAvatarInitial: document.getElementById("user-avatar-initial"),
+  userAccountLabel: document.getElementById("user-account-label"),
+  accountModal: document.getElementById("account-modal"),
+  btnCloseAccountModal: document.getElementById("btn-close-account-modal"),
+  accountModalTitle: document.getElementById("account-modal-title"),
+  accountProfileCard: document.getElementById("account-profile-card"),
+  btnAccountSwitchLanding: document.getElementById("btn-account-switch-landing"),
+  btnAccountLogout: document.getElementById("btn-account-logout"),
 
   // Contest Mode Switch & Contest / Question Timers
   btnModePractice: document.getElementById("btn-mode-practice"),
@@ -668,6 +732,10 @@ function updateStatementViewer() {
   elements.pdfViewer.src = getActiveStatementUrl(state.activeContestId, state.activeProblemId, { embedded: true });
   elements.pdfViewer.style.display = "block";
   elements.pdfFallback.style.display = "none";
+  if (elements.pdfViewer && !elements.pdfViewer._themeHookAttached) {
+    elements.pdfViewer._themeHookAttached = true;
+    elements.pdfViewer.addEventListener("load", () => syncStatementIframeTheme());
+  }
 }
 
 // =====================================================================
@@ -712,35 +780,13 @@ function initMonacoEditor() {
       paths: { vs: "https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs" },
     });
     window.require(["vs/editor/editor.main"], function () {
-      window.monaco.editor.defineTheme("obsidian-dark", {
-        base: "vs-dark",
-        inherit: true,
-        rules: [
-          { token: "comment", foreground: "6A9955", fontStyle: "italic" },
-          { token: "keyword", foreground: "C586C0" },
-          { token: "string", foreground: "CE9178" },
-          { token: "number", foreground: "B5CEA8" },
-          { token: "type", foreground: "4EC9B0" },
-        ],
-        colors: {
-          "editor.background": "#1E1E1E",
-          "editor.foreground": "#D4D4D4",
-          "editorLineNumber.foreground": "#6E7681",
-          "editorLineNumber.activeForeground": "#D4D4D4",
-          "editorGutter.background": "#1E1E1E",
-          "editor.lineHighlightBackground": "#282828",
-          "editorCursor.foreground": "#F5F5F5",
-          "editor.selectionBackground": "#264F78",
-          "scrollbarSlider.background": "#45454A80",
-          "scrollbarSlider.hoverBackground": "#5A5A60B0",
-          "scrollbarSlider.activeBackground": "#727278B0",
-        },
-      });
+      registerMonacoThemes();
+      const activeThemeMeta = getThemeMeta(state.theme);
 
       state.monacoEditor = window.monaco.editor.create(elements.editorContainer, {
         value: "",
         language: "python",
-        theme: "obsidian-dark",
+        theme: activeThemeMeta.monaco,
         automaticLayout: true,
         fontFamily: "'JetBrains Mono', 'Cascadia Code', Consolas, monospace",
         fontSize: state.editorFontSize || BASE_FONT_SIZE,
@@ -780,7 +826,7 @@ function initMonacoEditor() {
       if (elements.lcMonacoDiffContainer) {
         const diffFontSize = Math.max(10, (state.editorFontSize || BASE_FONT_SIZE) - 1.5);
         state.monacoDiffEditor = window.monaco.editor.createDiffEditor(elements.lcMonacoDiffContainer, {
-          theme: "obsidian-dark",
+          theme: activeThemeMeta.monaco,
           automaticLayout: true,
           fontFamily: "'JetBrains Mono', 'Cascadia Code', Consolas, monospace",
           fontSize: diffFontSize,
@@ -878,20 +924,51 @@ function enableFallbackEditor() {
 }
 
 // Problem Status (Solved vs Failed Attempt) Helpers
+function loadAllProblemStatusesFromLocal() {
+  try {
+    const scopedRaw = localStorage.getItem(`localcp_problem_statuses_map_${getActiveScopeKey()}`);
+    if (scopedRaw) {
+      const parsed = JSON.parse(scopedRaw);
+      if (parsed && typeof parsed === "object") {
+        state.allProblemStatuses = parsed;
+        return;
+      }
+    }
+  } catch (e) {}
+  state.allProblemStatuses = {};
+}
+
 function loadProblemStatuses() {
   if (!state.activeContestId) return;
-  try {
-    const raw = localStorage.getItem(`localcp_problem_statuses_${state.activeContestId}`);
-    state.problemStatuses = raw ? JSON.parse(raw) : {};
-  } catch (e) {
-    state.problemStatuses = {};
+  if (state.allProblemStatuses && state.allProblemStatuses[state.activeContestId]) {
+    state.problemStatuses = { ...state.allProblemStatuses[state.activeContestId] };
+    return;
   }
+  try {
+    const legacy = localStorage.getItem(`localcp_problem_statuses_${state.activeContestId}`);
+    if (!state.authUser && legacy) {
+      state.problemStatuses = JSON.parse(legacy) || {};
+      return;
+    }
+  } catch (e) {}
+  state.problemStatuses = {};
 }
 
 function saveProblemStatuses() {
   if (!state.activeContestId) return;
   try {
-    localStorage.setItem(`localcp_problem_statuses_${state.activeContestId}`, JSON.stringify(state.problemStatuses));
+    if (!state.allProblemStatuses || typeof state.allProblemStatuses !== "object") {
+      state.allProblemStatuses = {};
+    }
+    state.allProblemStatuses[state.activeContestId] = { ...state.problemStatuses };
+    localStorage.setItem(
+      `localcp_problem_statuses_map_${getActiveScopeKey()}`,
+      JSON.stringify(state.allProblemStatuses)
+    );
+    if (!state.authUser) {
+      localStorage.setItem(`localcp_problem_statuses_${state.activeContestId}`, JSON.stringify(state.problemStatuses));
+    }
+    scheduleUserStateSave();
   } catch (e) {}
 }
 
@@ -924,7 +1001,7 @@ function updateProblemStatusPill() {
 // =====================================================================
 
 function getChecklistStorageKey() {
-  return `localcp_checklist_${SESSION_ID}`;
+  return `localcp_checklist_${getActiveScopeKey()}`;
 }
 
 function getStoredStatusesForContest(contestId) {
@@ -932,12 +1009,16 @@ function getStoredStatusesForContest(contestId) {
   if (contestId === state.activeContestId && state.problemStatuses) {
     return state.problemStatuses;
   }
-  try {
-    const raw = localStorage.getItem(`localcp_problem_statuses_${contestId}`);
-    return raw ? JSON.parse(raw) : {};
-  } catch (e) {
-    return {};
+  if (state.allProblemStatuses && state.allProblemStatuses[contestId]) {
+    return state.allProblemStatuses[contestId];
   }
+  if (!state.authUser) {
+    try {
+      const raw = localStorage.getItem(`localcp_problem_statuses_${contestId}`);
+      return raw ? JSON.parse(raw) : {};
+    } catch (e) {}
+  }
+  return {};
 }
 
 function loadChecklistLocal() {
@@ -1345,7 +1426,7 @@ function toggleSidebar(forceOpen = null) {
 // =====================================================================
 
 function getSubmissionStorageKey() {
-  return `localcp_sub_history_${SESSION_ID}`;
+  return `localcp_sub_history_${getActiveScopeKey()}`;
 }
 
 function loadSubmissionHistoryMap() {
@@ -2099,34 +2180,55 @@ function toggleConsole(forceOpen = null) {
 }
 
 function initResizers() {
+  let isDraggingSidebar = false;
   let isDraggingCols = false;
   let isDraggingConsole = false;
 
+  if (elements.resizerSidebar) {
+    elements.resizerSidebar.addEventListener("mousedown", () => {
+      isDraggingSidebar = true;
+      elements.resizerSidebar.classList.add("resizing");
+      if (elements.pdfViewer) elements.pdfViewer.style.pointerEvents = "none";
+      document.body.style.cursor = "col-resize";
+    });
+  }
+
   if (elements.resizerCols) {
-    elements.resizerCols.addEventListener("mousedown", (e) => {
+    elements.resizerCols.addEventListener("mousedown", () => {
       isDraggingCols = true;
       elements.resizerCols.classList.add("resizing");
-      elements.pdfViewer.style.pointerEvents = "none";
+      if (elements.pdfViewer) elements.pdfViewer.style.pointerEvents = "none";
       document.body.style.cursor = "col-resize";
     });
   }
 
   if (elements.resizerConsole) {
-    elements.resizerConsole.addEventListener("mousedown", (e) => {
+    elements.resizerConsole.addEventListener("mousedown", () => {
       isDraggingConsole = true;
       elements.resizerConsole.classList.add("resizing");
-      elements.pdfViewer.style.pointerEvents = "none";
+      if (elements.pdfViewer) elements.pdfViewer.style.pointerEvents = "none";
       document.body.style.cursor = "row-resize";
     });
   }
 
   document.addEventListener("mousemove", (e) => {
-    if (!isDraggingCols && !isDraggingConsole) return;
+    if (!isDraggingSidebar && !isDraggingCols && !isDraggingConsole) return;
     const totalWidth = window.innerWidth;
 
-    if (isDraggingCols) {
-      const newWidth = Math.max(260, Math.min(e.clientX, totalWidth * 0.75));
+    if (isDraggingSidebar && elements.paneSidebar) {
+      const rect = elements.paneSidebar.getBoundingClientRect();
+      const dockRight = state.layout && state.layout.sidebarDock === "right";
+      const rawWidth = dockRight ? (rect.right - e.clientX) : (e.clientX - rect.left);
+      const newSidebarW = Math.max(190, Math.min(rawWidth, Math.min(380, totalWidth * 0.35)));
+      elements.paneSidebar.style.flex = `0 0 ${newSidebarW}px`;
+      state.layout.sidebarWidth = Math.round(newSidebarW);
+    } else if (isDraggingCols && elements.panePdf) {
+      const pdfRect = elements.panePdf.getBoundingClientRect();
+      const swapped = Boolean(state.layout && state.layout.swapPanes);
+      const rawPdfW = swapped ? (pdfRect.right - e.clientX) : (e.clientX - pdfRect.left);
+      const newWidth = Math.max(260, Math.min(rawPdfW, totalWidth * 0.72));
       elements.panePdf.style.flex = `0 0 ${newWidth}px`;
+      state.layout.statementWidth = Math.round(newWidth);
     } else if (isDraggingConsole && elements.workspaceRight) {
       const rect = elements.workspaceRight.getBoundingClientRect();
       const newHeight = Math.max(120, Math.min(rect.bottom - e.clientY, rect.height * 0.85));
@@ -2136,26 +2238,29 @@ function initResizers() {
   });
 
   document.addEventListener("mouseup", () => {
-    if (isDraggingCols || isDraggingConsole) {
+    if (isDraggingSidebar || isDraggingCols || isDraggingConsole) {
+      isDraggingSidebar = false;
       isDraggingCols = false;
       isDraggingConsole = false;
+      if (elements.resizerSidebar) elements.resizerSidebar.classList.remove("resizing");
       if (elements.resizerCols) elements.resizerCols.classList.remove("resizing");
       if (elements.resizerConsole) elements.resizerConsole.classList.remove("resizing");
-      elements.pdfViewer.style.pointerEvents = "auto";
+      if (elements.pdfViewer) elements.pdfViewer.style.pointerEvents = "auto";
       document.body.style.cursor = "default";
       if (state.monacoEditor) {
         state.monacoEditor.layout();
       }
+      scheduleUserStateSave();
     }
   });
 }
 
 // =====================================================================
-// Per-Contest & Per-Question Timers (Persisted per Session)
+// Per-Contest & Per-Question Timers (Persisted per User / Session)
 // =====================================================================
 
 function getTimersStorageKey() {
-  return `localcp_timers_${SESSION_ID}`;
+  return `localcp_timers_${getActiveScopeKey()}`;
 }
 
 function loadTimersMap() {
@@ -2173,7 +2278,7 @@ function loadTimersMap() {
   }
 }
 
-function saveTimersMap() {
+function saveTimersMap(syncDelayMs = 4000) {
   try {
     localStorage.setItem(
       getTimersStorageKey(),
@@ -2182,6 +2287,7 @@ function saveTimersMap() {
         contests: state.timer.contests,
       })
     );
+    scheduleUserStateSave(syncDelayMs);
   } catch (e) {}
 }
 
@@ -2441,7 +2547,10 @@ function initTimer() {
   }
 
   window.addEventListener("beforeunload", () => {
-    saveTimersMap();
+    saveTimersMap(0);
+    if (_userStatePendingSync || state.authUser) {
+      saveUserStateToServer({ keepalive: true });
+    }
     if (_checklistPendingSync) {
       saveChecklist({ syncServer: true, keepalive: true });
     }
@@ -3045,8 +3154,10 @@ async function loadContestsList(preferredContestId = null) {
       : ((state.activeContestId && validIds.has(state.activeContestId)) ? state.activeContestId : contests[0].contest_id);
 
     hydrateChecklistFromExistingProgress();
-    await selectContest(chosenId);
+    await selectContest(chosenId, state._pendingInitialProblemId || null);
+    state._pendingInitialProblemId = null;
     updateContestChecklistUI();
+    updateLandingHeroStats();
   } catch (err) {
     elements.contestSelect.innerHTML = "<option value=''>Error loading contests</option>";
   }
@@ -3130,6 +3241,8 @@ function renderProblemTabs(problems) {
       ? `Next: ${problems[activeIdx + 1].short_name} · ${problems[activeIdx + 1].name}`
       : "Last question in contest";
   }
+
+  renderNavSidebar();
 }
 
 async function navigateProblem(delta) {
@@ -3210,6 +3323,7 @@ async function selectProblem(problemId) {
 
   // Load code from disk & hydrate backend submission history / saved AC snapshots
   state.isDirty = false;
+  scheduleUserStateSave(800);
   await Promise.all([
     loadActiveCode(true),
     loadProblemHistoryFromServer(state.activeContestId, state.activeProblemId),
@@ -3455,7 +3569,7 @@ async function startJudging(suite) {
   elements.progressFill.style.width = "0%";
 
   const failFast = elements.chkFailFast ? elements.chkFailFast.checked : false;
-  let url = `/api/judge/run-stream?contest_id=${state.activeContestId}&problem_id=${state.activeProblemId}&lang=${state.activeLang}&suite=${suite}&fail_fast=${failFast}&session_id=${encodeURIComponent(SESSION_ID)}`;
+  let url = `/api/judge/run-stream?contest_id=${state.activeContestId}&problem_id=${state.activeProblemId}&lang=${state.activeLang}&suite=${suite}&fail_fast=${failFast}&session_id=${encodeURIComponent(getActiveScopeKey())}`;
   if (state.activeRefPath) {
     url += `&ref_submission=${encodeURIComponent(state.activeRefPath)}`;
   }
@@ -5118,7 +5232,7 @@ function openVisualizerModal(tabOverride = null) {
 }
 
 function exportSolvedArchive() {
-  window.location.href = `/api/export/solved-zip?session_id=${encodeURIComponent(SESSION_ID)}`;
+  window.location.href = `/api/export/solved-zip?session_id=${encodeURIComponent(getActiveScopeKey())}`;
 }
 
 let _cmdItems = [];
@@ -5511,10 +5625,11 @@ function initEventListeners() {
     });
   }
 
-  // Drag and drop code file onto editor pane
+  // Drag and drop code file onto editor pane (ignore internal pane layout drags)
   const editorDropzone = document.getElementById("editor-dropzone");
   if (elements.paneEditor) {
     elements.paneEditor.addEventListener("dragover", (e) => {
+      if (!e.dataTransfer || !e.dataTransfer.types || !e.dataTransfer.types.includes("Files")) return;
       e.preventDefault();
       if (editorDropzone) editorDropzone.classList.add("active");
     });
@@ -5523,10 +5638,10 @@ function initEventListeners() {
       if (editorDropzone) editorDropzone.classList.remove("active");
     });
     elements.paneEditor.addEventListener("drop", async (e) => {
-      e.preventDefault();
       if (editorDropzone) editorDropzone.classList.remove("active");
-      const files = e.dataTransfer.files;
+      const files = e.dataTransfer && e.dataTransfer.files;
       if (!files || files.length === 0) return;
+      e.preventDefault();
       const file = files[0];
 
       if (file.name.endsWith(".zip")) {
@@ -5588,7 +5703,7 @@ function initEventListeners() {
           }
         }
       }
-      if (hasZip && globalDropzone && !elements.paneEditor.contains(e.target)) {
+      if (hasZip && globalDropzone && !elements.paneEditor.contains(e.target) && (!elements.paneSidebar || !elements.paneSidebar.contains(e.target))) {
         globalDropzone.classList.add("active");
       }
     }
@@ -5603,7 +5718,7 @@ function initEventListeners() {
   });
   window.addEventListener("drop", async (e) => {
     if (globalDropzone) globalDropzone.classList.remove("active");
-    if (elements.paneEditor.contains(e.target)) return;
+    if (elements.paneEditor.contains(e.target) || (elements.paneSidebar && elements.paneSidebar.contains(e.target))) return;
     e.preventDefault();
     const files = e.dataTransfer.files;
     if (files && files.length > 0 && files[0].name.endsWith(".zip")) {
@@ -5618,6 +5733,7 @@ function initEventListeners() {
       state.activeRefPath = null;
       elements.refSubmissionSelect.value = "";
       updateRestoreOriginalButton();
+      scheduleUserStateSave(500);
       await loadActiveCode(true);
     });
   }
@@ -6166,6 +6282,10 @@ function initEventListeners() {
       e.preventDefault();
       toggleSidebar();
     }
+    if ((e.ctrlKey || e.metaKey) && e.key === "\\") {
+      e.preventDefault();
+      toggleNavSidebar();
+    }
     if ((e.ctrlKey || e.metaKey) && e.key === "s") {
       e.preventDefault();
       saveCodeToDisk();
@@ -6229,20 +6349,883 @@ function initMobileSwitcher() {
 }
 
 // =====================================================================
+// Theme Gallery, Per-User Saved State, Local Auth, Landing Page & Drag-Drop Sidebar
+// =====================================================================
+
+const THEME_CATALOG = [
+  {
+    id: "leetcode-dark",
+    name: "LeetCode Dark",
+    desc: "Classic dark practice canvas & Monaco Obsidian",
+    monaco: "obsidian-dark",
+    isLight: false,
+    swatches: ["#0F0F0F", "#1E1E1E", "#FFA116", "#2CBA5C"],
+  },
+  {
+    id: "midnight-blue",
+    name: "Midnight Navy",
+    desc: "Deep slate workspace & crisp cyan highlights",
+    monaco: "midnight-navy",
+    isLight: false,
+    swatches: ["#090E1A", "#0F172A", "#38BDF8", "#34D399"],
+  },
+  {
+    id: "catppuccin-mocha",
+    name: "Catppuccin Mocha",
+    desc: "Warm pastel dark palette for long sessions",
+    monaco: "catppuccin-mocha",
+    isLight: false,
+    swatches: ["#11111B", "#1E1E2E", "#FAB387", "#A6E3A1"],
+  },
+  {
+    id: "github-dark",
+    name: "GitHub Dark",
+    desc: "High-contrast developer dark neutral palette",
+    monaco: "github-dark",
+    isLight: false,
+    swatches: ["#010409", "#0D1117", "#58A6FF", "#3FB950"],
+  },
+  {
+    id: "clean-light",
+    name: "Clean Light",
+    desc: "Bright paper-clean workspace & light statement",
+    monaco: "clean-light",
+    isLight: true,
+    swatches: ["#F1F5F9", "#FFFFFF", "#D97706", "#16A34A"],
+  },
+];
+
+function getThemeMeta(themeId) {
+  return THEME_CATALOG.find((t) => t.id === themeId) || THEME_CATALOG[0];
+}
+
+function registerMonacoThemes() {
+  if (!window.monaco || !window.monaco.editor) return;
+  window.monaco.editor.defineTheme("obsidian-dark", {
+    base: "vs-dark",
+    inherit: true,
+    rules: [
+      { token: "comment", foreground: "6A9955", fontStyle: "italic" },
+      { token: "keyword", foreground: "C586C0" },
+      { token: "string", foreground: "CE9178" },
+      { token: "number", foreground: "B5CEA8" },
+      { token: "type", foreground: "4EC9B0" },
+    ],
+    colors: {
+      "editor.background": "#1E1E1E",
+      "editor.foreground": "#D4D4D4",
+      "editorLineNumber.foreground": "#6E7681",
+      "editorLineNumber.activeForeground": "#D4D4D4",
+      "editorGutter.background": "#1E1E1E",
+      "editor.lineHighlightBackground": "#282828",
+      "editorCursor.foreground": "#F5F5F5",
+      "editor.selectionBackground": "#264F78",
+    },
+  });
+  window.monaco.editor.defineTheme("midnight-navy", {
+    base: "vs-dark",
+    inherit: true,
+    rules: [
+      { token: "comment", foreground: "64748B", fontStyle: "italic" },
+      { token: "keyword", foreground: "7DD3FC" },
+      { token: "string", foreground: "86EFAC" },
+      { token: "number", foreground: "FDE047" },
+    ],
+    colors: {
+      "editor.background": "#0F172A",
+      "editor.foreground": "#F8FAFC",
+      "editorLineNumber.foreground": "#475569",
+      "editorGutter.background": "#0F172A",
+      "editor.lineHighlightBackground": "#1E293B",
+      "editor.selectionBackground": "#1D4ED855",
+    },
+  });
+  window.monaco.editor.defineTheme("catppuccin-mocha", {
+    base: "vs-dark",
+    inherit: true,
+    rules: [
+      { token: "comment", foreground: "6C7086", fontStyle: "italic" },
+      { token: "keyword", foreground: "CBA6F7" },
+      { token: "string", foreground: "A6E3A1" },
+      { token: "number", foreground: "FAB387" },
+    ],
+    colors: {
+      "editor.background": "#1E1E2E",
+      "editor.foreground": "#CDD6F4",
+      "editorLineNumber.foreground": "#585B70",
+      "editorGutter.background": "#1E1E2E",
+      "editor.lineHighlightBackground": "#31324480",
+      "editor.selectionBackground": "#45475A99",
+    },
+  });
+  window.monaco.editor.defineTheme("github-dark", {
+    base: "vs-dark",
+    inherit: true,
+    rules: [
+      { token: "comment", foreground: "8B949E", fontStyle: "italic" },
+      { token: "keyword", foreground: "FF7B72" },
+      { token: "string", foreground: "A5D6FF" },
+      { token: "number", foreground: "79C0FF" },
+    ],
+    colors: {
+      "editor.background": "#0D1117",
+      "editor.foreground": "#E6EDF3",
+      "editorLineNumber.foreground": "#6E7681",
+      "editorGutter.background": "#0D1117",
+      "editor.lineHighlightBackground": "#161B22",
+      "editor.selectionBackground": "#1F6FEB4D",
+    },
+  });
+  window.monaco.editor.defineTheme("clean-light", {
+    base: "vs",
+    inherit: true,
+    rules: [],
+    colors: {
+      "editor.background": "#FFFFFF",
+      "editor.foreground": "#0F172A",
+      "editorLineNumber.foreground": "#94A3B8",
+      "editorGutter.background": "#FFFFFF",
+      "editor.lineHighlightBackground": "#F1F5F9",
+      "editor.selectionBackground": "#BFDBFE",
+    },
+  });
+}
+
+function syncStatementIframeTheme() {
+  try {
+    const doc = elements.pdfViewer && elements.pdfViewer.contentDocument;
+    if (!doc || !doc.head) return;
+    const old = doc.getElementById("lc-iframe-theme-sync");
+    if (old) old.remove();
+
+    const meta = getThemeMeta(state.theme);
+    if (meta.id === "leetcode-dark") return;
+
+    const style = doc.createElement("style");
+    style.id = "lc-iframe-theme-sync";
+    if (meta.isLight) {
+      style.textContent = `
+        html, body { background: #FFFFFF !important; color: #0F172A !important; }
+        h1, h2, h3, h4, strong { color: #0F172A !important; }
+        p, li, td, th, span, div { color: #1E293B; }
+        pre, code, .sample-box, .sample-test, .io-block { background: #F8FAFC !important; color: #0F172A !important; border-color: #CBD5E1 !important; }
+        .obsidian-origin-banner, .problem-meta-bar, .meta-pill { background: #F1F5F9 !important; color: #334155 !important; border-color: #CBD5E1 !important; }
+        a { color: #2563EB !important; }
+      `;
+    } else {
+      style.textContent = `
+        html, body { background: ${meta.swatches[1]} !important; }
+      `;
+    }
+    doc.head.appendChild(style);
+  } catch (e) {}
+}
+
+function applyTheme(themeId, { skipSave = false } = {}) {
+  const meta = getThemeMeta(themeId);
+  state.theme = meta.id;
+  if (meta.id === "leetcode-dark") {
+    document.documentElement.removeAttribute("data-theme");
+  } else {
+    document.documentElement.setAttribute("data-theme", meta.id);
+  }
+  try {
+    localStorage.setItem("localcp_active_theme", meta.id);
+  } catch (e) {}
+
+  if (window.monaco && window.monaco.editor) {
+    window.monaco.editor.setTheme(meta.monaco);
+  }
+  syncStatementIframeTheme();
+
+  if (elements.themeGalleryGrid && elements.themeGalleryGrid.children.length > 0) {
+    renderThemeGalleryModal();
+  }
+  if (!skipSave) {
+    scheduleUserStateSave(250);
+  }
+}
+
+function renderThemeGalleryModal() {
+  if (!elements.themeGalleryGrid) return;
+  elements.themeGalleryGrid.innerHTML = "";
+  THEME_CATALOG.forEach((t) => {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = `theme-swatch-card${state.theme === t.id ? " active" : ""}`;
+    card.innerHTML = `
+      <div class="theme-swatch-preview" style="background:${t.swatches[0]};">
+        <div class="theme-swatch-dots">
+          <span style="background:${t.swatches[2]}"></span>
+          <span style="background:${t.swatches[3]}"></span>
+          <span style="background:${t.swatches[1]}; border:1px solid rgba(128,128,128,0.4);"></span>
+        </div>
+        <div class="theme-swatch-bars">
+          <span style="flex:1; background:${t.swatches[1]};"></span>
+          <span style="flex:2; background:${t.swatches[1]};"></span>
+        </div>
+      </div>
+      <div class="theme-swatch-meta">
+        <strong>${escapeHtml(t.name)}</strong>
+        <span>${escapeHtml(t.desc)}</span>
+      </div>
+    `;
+    card.addEventListener("click", () => applyTheme(t.id));
+    elements.themeGalleryGrid.appendChild(card);
+  });
+}
+
+function openThemeModal() {
+  if (!elements.themeModal) return;
+  renderThemeGalleryModal();
+  elements.themeModal.style.display = "flex";
+  refreshIcons();
+}
+
+let _userStateSaveTimer = null;
+let _userStatePendingSync = false;
+
+function collectUserStatePayload() {
+  return {
+    theme: state.theme,
+    layout: {
+      navSidebarOpen: Boolean(state.layout.navSidebarOpen),
+      sidebarDock: state.layout.sidebarDock === "right" ? "right" : "left",
+      sidebarWidth: Number(state.layout.sidebarWidth || 245),
+      statementWidth: state.layout.statementWidth || null,
+      swapPanes: Boolean(state.layout.swapPanes),
+    },
+    timers: {
+      mode: state.timer.mode,
+      contests: state.timer.contests,
+    },
+    problem_statuses: state.allProblemStatuses || {},
+    preferences: {
+      activeContestId: state.activeContestId,
+      activeProblemId: state.activeProblemId,
+      activeLang: state.activeLang,
+    },
+    cf_handle: state.cfHandle || "",
+    updated_at: Date.now(),
+  };
+}
+
+function scheduleUserStateSave(delayMs = 400) {
+  _userStatePendingSync = true;
+  if (_userStateSaveTimer) clearTimeout(_userStateSaveTimer);
+  _userStateSaveTimer = setTimeout(() => {
+    saveUserStateToServer();
+  }, Math.max(50, delayMs));
+}
+
+async function saveUserStateToServer({ keepalive = false } = {}) {
+  if (_userStateSaveTimer) {
+    clearTimeout(_userStateSaveTimer);
+    _userStateSaveTimer = null;
+  }
+  _userStatePendingSync = false;
+  try {
+    await fetch("/api/user/state", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(collectUserStatePayload()),
+      keepalive,
+    });
+  } catch (e) {}
+}
+
+function applySavedUserState(userState) {
+  if (!userState || typeof userState !== "object") return;
+  if (userState.theme) {
+    applyTheme(userState.theme, { skipSave: true });
+  }
+  if (userState.layout && typeof userState.layout === "object") {
+    state.layout = {
+      navSidebarOpen: userState.layout.navSidebarOpen !== false,
+      sidebarDock: userState.layout.sidebarDock === "right" ? "right" : "left",
+      sidebarWidth: Number(userState.layout.sidebarWidth || 245),
+      statementWidth: userState.layout.statementWidth || null,
+      swapPanes: Boolean(userState.layout.swapPanes),
+    };
+    applyLayoutState({ skipSave: true });
+  }
+  if (userState.timers && typeof userState.timers === "object") {
+    state.timer.mode = userState.timers.mode === "contest" ? "contest" : "practice";
+    state.timer.contests = userState.timers.contests && typeof userState.timers.contests === "object"
+      ? userState.timers.contests
+      : {};
+    setContestMode(state.timer.mode, { skipSave: true });
+    updateTimerDisplay();
+  }
+  if (userState.problem_statuses && typeof userState.problem_statuses === "object") {
+    state.allProblemStatuses = userState.problem_statuses;
+  }
+  if (userState.cf_handle) {
+    state.cfHandle = userState.cf_handle;
+    if (elements.cfHandleInput) elements.cfHandleInput.value = userState.cf_handle;
+  }
+  if (userState.preferences && typeof userState.preferences === "object") {
+    const prefs = userState.preferences;
+    if (prefs.activeContestId) state.activeContestId = prefs.activeContestId;
+    if (prefs.activeProblemId) state._pendingInitialProblemId = prefs.activeProblemId;
+    if (prefs.activeLang) state.activeLang = normalizeSupportedLang(prefs.activeLang);
+  }
+}
+
+let _authMode = "login";
+
+function hasGuestProgressOnClient() {
+  try {
+    const clRaw = localStorage.getItem(`localcp_checklist_${SESSION_ID}`);
+    if (clRaw) {
+      const parsed = JSON.parse(clRaw);
+      if (parsed && parsed.contests && Object.keys(parsed.contests).length > 0) return true;
+    }
+    const tRaw = localStorage.getItem(`localcp_timers_${SESSION_ID}`);
+    if (tRaw) {
+      const parsed = JSON.parse(tRaw);
+      if (parsed && parsed.contests && Object.keys(parsed.contests).length > 0) return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+function updateLandingHeroStats() {
+  const regular = (state.contests || []).filter((c) => !c.is_practice);
+  const probs = regular.reduce((acc, c) => acc + ((c.problems && c.problems.length) || 0), 0);
+  if (elements.landingStatContests && regular.length > 0) {
+    elements.landingStatContests.textContent = String(regular.length);
+  }
+  if (elements.landingStatProblems && probs > 0) {
+    elements.landingStatProblems.textContent = String(probs);
+  }
+}
+
+function switchAuthTab(mode) {
+  _authMode = mode === "signup" ? "signup" : "login";
+  if (elements.btnAuthTabLogin) elements.btnAuthTabLogin.classList.toggle("active", _authMode === "login");
+  if (elements.btnAuthTabSignup) elements.btnAuthTabSignup.classList.toggle("active", _authMode === "signup");
+  if (elements.authDisplayWrap) elements.authDisplayWrap.style.display = _authMode === "signup" ? "flex" : "none";
+  if (elements.authSubmitLabel) {
+    elements.authSubmitLabel.textContent = _authMode === "signup" ? "Create Account & Open Workspace" : "Sign In & Open Workspace";
+  }
+  if (elements.authMigrateWrap) {
+    elements.authMigrateWrap.style.display = (_authMode === "signup" && hasGuestProgressOnClient()) ? "flex" : "none";
+  }
+  if (elements.authErrorBox) {
+    elements.authErrorBox.style.display = "none";
+    elements.authErrorBox.textContent = "";
+  }
+}
+
+function showLandingView(mode = "login") {
+  switchAuthTab(mode);
+  if (elements.btnContinueGuest) {
+    const lbl = elements.btnContinueGuest.querySelector("span");
+    if (lbl) {
+      lbl.textContent = state.authUser
+        ? `Return to Workspace (@${state.authUser.username})`
+        : "Continue as Guest";
+    }
+  }
+  document.documentElement.setAttribute("data-landing", "1");
+  if (elements.landingView) elements.landingView.style.display = "flex";
+  refreshIcons();
+}
+
+function hideLandingView() {
+  document.documentElement.removeAttribute("data-landing");
+  if (elements.landingView) elements.landingView.style.display = "none";
+  if (state.monacoEditor) {
+    setTimeout(() => state.monacoEditor.layout(), 40);
+  }
+}
+
+function updateUserAccountUI() {
+  if (!elements.userAccountLabel || !elements.userAvatarInitial) return;
+  if (state.authUser) {
+    const label = state.authUser.display_name || state.authUser.username;
+    elements.userAccountLabel.textContent = `@${state.authUser.username}`;
+    elements.userAvatarInitial.textContent = (label[0] || "U").toUpperCase();
+  } else {
+    elements.userAccountLabel.textContent = "Guest";
+    elements.userAvatarInitial.textContent = "G";
+  }
+}
+
+function renderAccountModal() {
+  if (!elements.accountProfileCard) return;
+  if (state.authUser) {
+    const u = state.authUser;
+    if (elements.accountModalTitle) elements.accountModalTitle.textContent = `@${u.username} — Saved Workspace`;
+    if (elements.btnAccountLogout) elements.btnAccountLogout.style.display = "inline-flex";
+    elements.accountProfileCard.innerHTML = `
+      <div class="account-summary-row">
+        <div class="account-avatar-lg">${escapeHtml((u.display_name || u.username)[0].toUpperCase())}</div>
+        <div>
+          <strong style="display:block;font-size:15px;">${escapeHtml(u.display_name || u.username)}</strong>
+          <span style="font-size:12.5px;color:var(--text-secondary);">@${escapeHtml(u.username)} &bull; Saved inside user_workspaces/${escapeHtml(u.user_id)}</span>
+        </div>
+      </div>
+      <div class="account-stats-pair">
+        <div class="timer-stat-card">
+          <span class="timer-stat-label">Saved AC Problems</span>
+          <strong class="timer-stat-val">${Number(u.accepted_problems || 0)}</strong>
+        </div>
+        <div class="timer-stat-card">
+          <span class="timer-stat-label">Submissions Logged</span>
+          <strong class="timer-stat-val">${Number(u.submissions_count || 0)}</strong>
+        </div>
+      </div>
+    `;
+  } else {
+    if (elements.accountModalTitle) elements.accountModalTitle.textContent = "Guest Mode";
+    if (elements.btnAccountLogout) elements.btnAccountLogout.style.display = "none";
+    elements.accountProfileCard.innerHTML = `
+      <div class="account-summary-row">
+        <div class="account-avatar-lg">G</div>
+        <div>
+          <strong style="display:block;font-size:15px;">Guest Workspace</strong>
+          <span style="font-size:12.5px;color:var(--text-secondary);">Create a free local account to tie themes, layout, accepted code &amp; standings to your username.</span>
+        </div>
+      </div>
+    `;
+  }
+}
+
+function openAccountModal() {
+  if (!elements.accountModal) return;
+  renderAccountModal();
+  elements.accountModal.style.display = "flex";
+  refreshIcons();
+}
+
+async function hydrateForActiveScope(userState = null) {
+  loadSubmissionHistoryMap();
+  loadChecklistLocal();
+  loadAllProblemStatusesFromLocal();
+  loadTimersMap();
+  applySavedUserState(userState);
+  await syncChecklistWithServer();
+  updateUserAccountUI();
+}
+
+async function fetchAuthStatus() {
+  try {
+    const res = await fetch("/api/auth/me");
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.authenticated && data.user) {
+      state.authUser = data.user;
+      try {
+        localStorage.setItem("localcp_auth_hint", "1");
+      } catch (e) {}
+      hideLandingView();
+      await hydrateForActiveScope(data.user_state);
+    } else {
+      state.authUser = null;
+      try {
+        localStorage.removeItem("localcp_auth_hint");
+      } catch (e) {}
+      const enteredGuest = localStorage.getItem("localcp_guest_entered") === "1";
+      await hydrateForActiveScope(data.user_state);
+      if (enteredGuest) {
+        hideLandingView();
+      } else {
+        showLandingView("login");
+      }
+    }
+  } catch (err) {
+    console.warn("Auth check fallback:", err);
+  }
+}
+
+async function handleAuthFormSubmit(e) {
+  e.preventDefault();
+  if (!elements.authUsername || !elements.authPassword) return;
+  const username = elements.authUsername.value.trim();
+  const password = elements.authPassword.value;
+  const displayName = elements.authDisplayName ? elements.authDisplayName.value.trim() : "";
+
+  if (elements.btnAuthSubmit) elements.btnAuthSubmit.disabled = true;
+  if (elements.authErrorBox) elements.authErrorBox.style.display = "none";
+
+  try {
+    const isSignup = _authMode === "signup";
+    const endpoint = isSignup ? "/api/auth/signup" : "/api/auth/login";
+    const body = isSignup
+      ? {
+          username,
+          password,
+          display_name: displayName,
+          migrate_guest_session_id: (elements.chkMigrateGuest && elements.chkMigrateGuest.checked) ? SESSION_ID : null,
+          initial_state: (elements.chkMigrateGuest && elements.chkMigrateGuest.checked) ? collectUserStatePayload() : null,
+        }
+      : { username, password };
+
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Authentication failed.");
+
+    state.authUser = data.user;
+    try {
+      localStorage.setItem("localcp_auth_hint", "1");
+    } catch (e2) {}
+    elements.authPassword.value = "";
+    hideLandingView();
+    await hydrateForActiveScope(data.user_state);
+    await loadContestsList(state.activeContestId);
+    refreshIcons();
+  } catch (err) {
+    if (elements.authErrorBox) {
+      elements.authErrorBox.textContent = err.message || "Authentication failed.";
+      elements.authErrorBox.style.display = "block";
+    }
+  } finally {
+    if (elements.btnAuthSubmit) elements.btnAuthSubmit.disabled = false;
+  }
+}
+
+function enterGuestMode() {
+  if (!state.authUser) {
+    try {
+      localStorage.setItem("localcp_guest_entered", "1");
+    } catch (e) {}
+  }
+  hideLandingView();
+  updateUserAccountUI();
+}
+
+async function logoutUser() {
+  try {
+    await saveUserStateToServer();
+    await fetch("/api/auth/logout", { method: "POST" });
+  } catch (e) {}
+  state.authUser = null;
+  try {
+    localStorage.removeItem("localcp_auth_hint");
+    localStorage.removeItem("localcp_guest_entered");
+  } catch (e) {}
+  if (elements.accountModal) elements.accountModal.style.display = "none";
+  await hydrateForActiveScope(null);
+  await loadContestsList();
+  showLandingView("login");
+}
+
+function initAuthAndLandingHandlers() {
+  if (elements.btnAuthTabLogin) elements.btnAuthTabLogin.addEventListener("click", () => switchAuthTab("login"));
+  if (elements.btnAuthTabSignup) elements.btnAuthTabSignup.addEventListener("click", () => switchAuthTab("signup"));
+  if (elements.authForm) elements.authForm.addEventListener("submit", handleAuthFormSubmit);
+  if (elements.btnContinueGuest) elements.btnContinueGuest.addEventListener("click", enterGuestMode);
+  if (elements.btnBrandLanding) elements.btnBrandLanding.addEventListener("click", () => showLandingView(state.authUser ? "login" : "login"));
+  if (elements.btnUserAccount) elements.btnUserAccount.addEventListener("click", openAccountModal);
+  if (elements.btnCloseAccountModal && elements.accountModal) {
+    elements.btnCloseAccountModal.addEventListener("click", () => { elements.accountModal.style.display = "none"; });
+    elements.accountModal.addEventListener("click", (e) => {
+      if (e.target === elements.accountModal) elements.accountModal.style.display = "none";
+    });
+  }
+  if (elements.btnAccountSwitchLanding) {
+    elements.btnAccountSwitchLanding.addEventListener("click", () => {
+      if (elements.accountModal) elements.accountModal.style.display = "none";
+      showLandingView("login");
+    });
+  }
+  if (elements.btnAccountLogout) {
+    elements.btnAccountLogout.addEventListener("click", logoutUser);
+  }
+  if (elements.btnThemePicker) {
+    elements.btnThemePicker.addEventListener("click", openThemeModal);
+  }
+  if (elements.btnCloseThemeModal && elements.themeModal) {
+    elements.btnCloseThemeModal.addEventListener("click", () => { elements.themeModal.style.display = "none"; });
+    elements.themeModal.addEventListener("click", (e) => {
+      if (e.target === elements.themeModal) elements.themeModal.style.display = "none";
+    });
+  }
+  if (elements.btnCloseThemeDone && elements.themeModal) {
+    elements.btnCloseThemeDone.addEventListener("click", () => { elements.themeModal.style.display = "none"; });
+  }
+}
+
+function toggleNavSidebar(forceOpen = null) {
+  const open = forceOpen !== null ? Boolean(forceOpen) : !state.layout.navSidebarOpen;
+  state.layout.navSidebarOpen = open;
+  applyLayoutState();
+}
+
+function applyLayoutState({ skipSave = false } = {}) {
+  const { navSidebarOpen, sidebarDock, sidebarWidth, statementWidth, swapPanes } = state.layout;
+  if (elements.workspaceLayout) {
+    elements.workspaceLayout.dataset.sidebarDock = sidebarDock === "right" ? "right" : "left";
+    elements.workspaceLayout.dataset.swapPanes = swapPanes ? "true" : "false";
+  }
+  if (elements.paneSidebar) {
+    elements.paneSidebar.classList.toggle("collapsed", !navSidebarOpen);
+    if (navSidebarOpen && sidebarWidth) {
+      elements.paneSidebar.style.flex = `0 0 ${sidebarWidth}px`;
+    }
+  }
+  if (elements.resizerSidebar) {
+    elements.resizerSidebar.classList.toggle("hidden", !navSidebarOpen);
+  }
+  if (elements.btnToggleNavSidebar) {
+    elements.btnToggleNavSidebar.classList.toggle("active", Boolean(navSidebarOpen));
+  }
+  if (elements.panePdf && statementWidth && state.isSidebarOpen) {
+    elements.panePdf.style.flex = `0 0 ${statementWidth}px`;
+  }
+  if (state.monacoEditor) {
+    setTimeout(() => state.monacoEditor.layout(), 50);
+  }
+  if (!skipSave) {
+    scheduleUserStateSave(300);
+  }
+}
+
+function renderNavSidebar() {
+  if (!elements.sidebarProblemList || !state.contestMeta || !Array.isArray(state.contestMeta.problems)) return;
+  const q = (elements.sidebarFilterInput ? elements.sidebarFilterInput.value : "").trim().toLowerCase();
+  elements.sidebarProblemList.innerHTML = "";
+
+  state.contestMeta.problems.forEach((p) => {
+    const label = `${p.short_name} ${p.name}`.toLowerCase();
+    if (q && !label.includes(q)) return;
+
+    const isActive = p.problem_id === state.activeProblemId;
+    const isChecked = isProblemCheckedInChecklist(state.activeContestId, p.problem_id);
+    const stat = state.problemStatuses[p.problem_id];
+    const pTimer = state.activeContestId ? ensureProblemTimer(state.activeContestId, p.problem_id) : null;
+
+    let badgeText = "";
+    let badgeClass = "";
+    if (isChecked || (stat && stat.verdict === "AC")) {
+      badgeText = "AC";
+      badgeClass = " is-ac";
+    } else if (stat && stat.verdict) {
+      badgeText = stat.verdict;
+      badgeClass = " is-wa";
+    }
+
+    const timeStr = pTimer && pTimer.elapsedSec > 0 ? formatDuration(pTimer.elapsedSec, false) : "";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `sidebar-problem-item${isActive ? " active" : ""}`;
+    btn.innerHTML = `
+      <div class="sidebar-prob-left">
+        <span class="sidebar-prob-code">${escapeHtml(p.short_name)}</span>
+        <span class="sidebar-prob-name">${escapeHtml(p.name)}</span>
+      </div>
+      <div class="sidebar-prob-right">
+        ${timeStr ? `<span class="timer-tag">${escapeHtml(timeStr)}</span>` : ""}
+        ${badgeText ? `<span class="sidebar-prob-verdict${badgeClass}">${escapeHtml(badgeText)}</span>` : ""}
+      </div>
+    `;
+    btn.addEventListener("click", () => selectProblem(p.problem_id));
+    elements.sidebarProblemList.appendChild(btn);
+  });
+}
+
+async function handleSidebarDroppedFile(file) {
+  if (!file) return;
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith(".zip")) {
+    await uploadZipFile(file);
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = async (evt) => {
+    const content = String(evt.target.result || "");
+    if (lower.endsWith(".in") || lower.endsWith(".txt")) {
+      setConsoleView("custom");
+      if (elements.customStdinInput) elements.customStdinInput.value = content;
+      return;
+    }
+    const ext = "." + lower.split(".").pop();
+    let lang = state.activeLang;
+    if (ext === ".py") lang = "python";
+    else if (ext === ".java") lang = "java";
+    else if (ext === ".cpp" || ext === ".cc" || ext === ".cxx") lang = "cpp";
+    if (lang !== state.activeLang) {
+      state.activeLang = lang;
+      if (elements.langSelect) elements.langSelect.value = lang;
+    }
+    state.activeRefPath = null;
+    setEditorCode(content, lang);
+    await saveCodeToDisk();
+    if (elements.saveIndicator) {
+      elements.saveIndicator.textContent = `Dropped ${file.name}!`;
+      setTimeout(() => setDirty(false), 2200);
+    }
+  };
+  reader.readAsText(file);
+}
+
+function initDragDropLayoutAndSidebar() {
+  if (elements.btnToggleNavSidebar) {
+    elements.btnToggleNavSidebar.addEventListener("click", () => toggleNavSidebar());
+  }
+  if (elements.btnCloseNavSidebar) {
+    elements.btnCloseNavSidebar.addEventListener("click", () => toggleNavSidebar(false));
+  }
+  if (elements.btnSidebarSwapDock) {
+    elements.btnSidebarSwapDock.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.layout.sidebarDock = state.layout.sidebarDock === "right" ? "left" : "right";
+      applyLayoutState();
+    });
+  }
+  if (elements.btnSwapPanes) {
+    elements.btnSwapPanes.addEventListener("click", () => {
+      state.layout.swapPanes = !state.layout.swapPanes;
+      applyLayoutState();
+    });
+  }
+  if (elements.sidebarFilterInput) {
+    elements.sidebarFilterInput.addEventListener("input", renderNavSidebar);
+  }
+
+  // 1. Drag-and-Drop Sidebar Dock (Left vs Right edge)
+  let draggingPart = null;
+  if (elements.sidebarDragHandle) {
+    elements.sidebarDragHandle.addEventListener("dragstart", (e) => {
+      draggingPart = "sidebar";
+      e.dataTransfer.setData("text/plain", "sidebar");
+      e.dataTransfer.effectAllowed = "move";
+      if (elements.dockDropLeft) elements.dockDropLeft.style.display = "flex";
+      if (elements.dockDropRight) elements.dockDropRight.style.display = "flex";
+    });
+    elements.sidebarDragHandle.addEventListener("dragend", () => {
+      draggingPart = null;
+      if (elements.dockDropLeft) elements.dockDropLeft.style.display = "none";
+      if (elements.dockDropRight) elements.dockDropRight.style.display = "none";
+    });
+  }
+
+  [
+    { zone: elements.dockDropLeft, side: "left" },
+    { zone: elements.dockDropRight, side: "right" },
+  ].forEach(({ zone, side }) => {
+    if (!zone) return;
+    zone.addEventListener("dragover", (e) => {
+      if (draggingPart !== "sidebar") return;
+      e.preventDefault();
+      zone.classList.add("drag-hover");
+    });
+    zone.addEventListener("dragleave", () => zone.classList.remove("drag-hover"));
+    zone.addEventListener("drop", (e) => {
+      zone.classList.remove("drag-hover");
+      if (draggingPart !== "sidebar") return;
+      e.preventDefault();
+      state.layout.sidebarDock = side;
+      applyLayoutState();
+    });
+  });
+
+  // 2. Drag Statement Header <-> Editor Tabbar to Swap Sides
+  if (elements.statementDragHeader) {
+    elements.statementDragHeader.addEventListener("dragstart", (e) => {
+      draggingPart = "statement";
+      e.dataTransfer.setData("text/plain", "statement");
+      e.dataTransfer.effectAllowed = "move";
+    });
+    elements.statementDragHeader.addEventListener("dragend", () => {
+      draggingPart = null;
+      if (elements.paneEditor) elements.paneEditor.classList.remove("drag-swap-hover");
+    });
+  }
+  if (elements.editorDragHeader) {
+    elements.editorDragHeader.addEventListener("dragstart", (e) => {
+      draggingPart = "editor";
+      e.dataTransfer.setData("text/plain", "editor");
+      e.dataTransfer.effectAllowed = "move";
+    });
+    elements.editorDragHeader.addEventListener("dragend", () => {
+      draggingPart = null;
+      if (elements.panePdf) elements.panePdf.classList.remove("drag-swap-hover");
+    });
+  }
+  if (elements.paneEditor) {
+    elements.paneEditor.addEventListener("dragover", (e) => {
+      if (draggingPart === "statement") {
+        e.preventDefault();
+        elements.paneEditor.classList.add("drag-swap-hover");
+      }
+    });
+    elements.paneEditor.addEventListener("dragleave", () => elements.paneEditor.classList.remove("drag-swap-hover"));
+    elements.paneEditor.addEventListener("drop", (e) => {
+      elements.paneEditor.classList.remove("drag-swap-hover");
+      if (draggingPart === "statement") {
+        e.preventDefault();
+        state.layout.swapPanes = !state.layout.swapPanes;
+        applyLayoutState();
+      }
+    });
+  }
+  if (elements.panePdf) {
+    elements.panePdf.addEventListener("dragover", (e) => {
+      if (draggingPart === "editor") {
+        e.preventDefault();
+        elements.panePdf.classList.add("drag-swap-hover");
+      }
+    });
+    elements.panePdf.addEventListener("dragleave", () => elements.panePdf.classList.remove("drag-swap-hover"));
+    elements.panePdf.addEventListener("drop", (e) => {
+      elements.panePdf.classList.remove("drag-swap-hover");
+      if (draggingPart === "editor") {
+        e.preventDefault();
+        state.layout.swapPanes = !state.layout.swapPanes;
+        applyLayoutState();
+      }
+    });
+  }
+
+  // 3. Drag-Drop .zip / .cpp / .py / .java / .in onto Sidebar
+  if (elements.paneSidebar) {
+    elements.paneSidebar.addEventListener("dragover", (e) => {
+      if (e.dataTransfer && e.dataTransfer.types && e.dataTransfer.types.includes("Files")) {
+        e.preventDefault();
+        e.stopPropagation();
+        elements.paneSidebar.classList.add("file-drag-over");
+      }
+    });
+    elements.paneSidebar.addEventListener("dragleave", (e) => {
+      if (e.relatedTarget && elements.paneSidebar.contains(e.relatedTarget)) return;
+      elements.paneSidebar.classList.remove("file-drag-over");
+    });
+    elements.paneSidebar.addEventListener("drop", async (e) => {
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        elements.paneSidebar.classList.remove("file-drag-over");
+        await handleSidebarDroppedFile(e.dataTransfer.files[0]);
+      }
+    });
+  }
+
+  applyLayoutState({ skipSave: true });
+}
+
+// =====================================================================
 // App Entrypoint
 // =====================================================================
 
 document.addEventListener("DOMContentLoaded", async () => {
-  loadSubmissionHistoryMap();
-  loadChecklistLocal();
+  initAuthAndLandingHandlers();
+  initDragDropLayoutAndSidebar();
   initResizers();
   initTimer();
   initMobileSwitcher();
   initEventListeners();
   initMonacoEditor();
+  applyTheme(state.theme, { skipSave: true });
+  await fetchAuthStatus();
   await fetchToolchainStatus();
-  await loadContestsList();
+  await loadContestsList(state.activeContestId);
   await loadPracticeSettings();
-  await syncChecklistWithServer();
   refreshIcons();
 });

@@ -25,8 +25,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.auth import AUTH_COOKIE_NAME, LocalAuthManager
 from app.models import (
     AppConfig,
+    AuthLoginRequest,
+    AuthSignupRequest,
+    AuthStatusResponse,
+    AuthUserInfo,
     CfVerdictSyncResponse,
     ChecklistPayload,
     CodeResponse,
@@ -56,6 +61,7 @@ from app.models import (
     StressTestResult,
     SubmissionRecord,
     SystemStatus,
+    UserStatePayload,
     Verdict,
 )
 from app.parser import (
@@ -90,6 +96,7 @@ TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
 practice_registry = PracticeRegistry(BASE_DIR)
+auth_manager = LocalAuthManager(USER_WORKSPACES_ROOT)
 
 SESSION_COOKIE_NAME = "cp_session_id"
 SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_\-]{8,64}$")
@@ -157,7 +164,14 @@ def get_session_id(
     request: Request,
     session_id: Optional[str] = Query(default=None),
 ) -> Optional[str]:
-    """Resolves validated user session ID from query param, X-Session-Id header, or cookie."""
+    """
+    Resolves effective workspace scope:
+    authenticated account user_id takes priority over guest session parameters.
+    """
+    auth_token = request.cookies.get(AUTH_COOKIE_NAME)
+    user = auth_manager.verify_token(auth_token)
+    if user:
+        return str(user["user_id"])
     return (
         _sanitize_session_id(session_id)
         or _sanitize_session_id(request.headers.get("X-Session-Id"))
@@ -355,6 +369,130 @@ def get_or_create_session(response: Response, session_id: Optional[str] = Depend
     sid = _sanitize_session_id(session_id) or f"u_{secrets.token_hex(12)}"
     response.set_cookie(key=SESSION_COOKIE_NAME, value=sid, samesite="lax", httponly=False)
     return {"session_id": sid}
+
+
+def _build_auth_status(
+    user: Optional[dict],
+    scope_id: Optional[str],
+    migrated: bool = False,
+) -> AuthStatusResponse:
+    if not user:
+        user_state = auth_manager.load_user_state(scope_id) if scope_id else {}
+        return AuthStatusResponse(
+            authenticated=False,
+            user=None,
+            effective_scope_id=scope_id,
+            migrated_guest_data=False,
+            user_state=user_state,
+        )
+    uid = str(user["user_id"])
+    stats = auth_manager.count_user_solved_stats(uid)
+    user_info = AuthUserInfo(
+        user_id=uid,
+        username=str(user["username"]),
+        display_name=str(user.get("display_name") or user["username"]),
+        created_at=int(user.get("created_at") or 0),
+        last_login_at=int(user.get("last_login_at") or 0),
+        accepted_problems=stats["accepted_problems"],
+        submissions_count=stats["submissions_count"],
+    )
+    return AuthStatusResponse(
+        authenticated=True,
+        user=user_info,
+        effective_scope_id=uid,
+        migrated_guest_data=migrated,
+        user_state=auth_manager.load_user_state(uid),
+    )
+
+
+@app.get("/api/auth/me", response_model=AuthStatusResponse)
+def auth_me(request: Request, session_id: Optional[str] = Depends(get_session_id)) -> AuthStatusResponse:
+    """Returns active authenticated user profile & persisted state, or guest state."""
+    user = auth_manager.verify_token(request.cookies.get(AUTH_COOKIE_NAME))
+    return _build_auth_status(user, session_id)
+
+
+@app.post("/api/auth/signup", response_model=AuthStatusResponse)
+def auth_signup(payload: AuthSignupRequest, response: Response, request: Request) -> AuthStatusResponse:
+    """Creates a local user account, migrates optional guest progress, and issues signed cookie."""
+    try:
+        user = auth_manager.signup_user(payload.username, payload.password, payload.display_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except FileExistsError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+
+    guest_sid = (
+        _sanitize_session_id(payload.migrate_guest_session_id)
+        or _sanitize_session_id(request.headers.get("X-Session-Id"))
+        or _sanitize_session_id(request.cookies.get(SESSION_COOKIE_NAME))
+    )
+    migrated = auth_manager.migrate_guest_workspace(guest_sid, user["user_id"])
+    if isinstance(payload.initial_state, dict) and payload.initial_state:
+        auth_manager.save_user_state(user["user_id"], payload.initial_state)
+
+    token = auth_manager.create_token(user["user_id"], user["username"])
+    response.set_cookie(
+        key=AUTH_COOKIE_NAME,
+        value=token,
+        max_age=30 * 24 * 3600,
+        samesite="lax",
+        httponly=True,
+        path="/",
+    )
+    return _build_auth_status(user, user["user_id"], migrated=migrated)
+
+
+@app.post("/api/auth/login", response_model=AuthStatusResponse)
+def auth_login(payload: AuthLoginRequest, response: Response) -> AuthStatusResponse:
+    """Authenticates a local user account and issues a signed session cookie."""
+    user = auth_manager.authenticate_user(payload.username, payload.password)
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password.",
+        )
+    token = auth_manager.create_token(user["user_id"], user["username"])
+    response.set_cookie(
+        key=AUTH_COOKIE_NAME,
+        value=token,
+        max_age=30 * 24 * 3600,
+        samesite="lax",
+        httponly=True,
+        path="/",
+    )
+    return _build_auth_status(user, user["user_id"])
+
+
+@app.post("/api/auth/logout")
+def auth_logout(response: Response):
+    """Logs out the authenticated user and clears the signed auth cookie."""
+    response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
+    return {"status": "logged_out"}
+
+
+@app.get("/api/user/state", response_model=UserStatePayload)
+def get_user_state(session_id: Optional[str] = Depends(get_session_id)) -> UserStatePayload:
+    """Loads persisted theme, drag-drop layout, timers, statuses & preferences for current user/session."""
+    sid = _sanitize_session_id(session_id)
+    if not sid:
+        return UserStatePayload()
+    data = auth_manager.load_user_state(sid)
+    return UserStatePayload.model_validate(data) if data else UserStatePayload()
+
+
+@app.put("/api/user/state", response_model=UserStatePayload)
+def save_user_state(
+    payload: UserStatePayload,
+    session_id: Optional[str] = Depends(get_session_id),
+) -> UserStatePayload:
+    """Persists theme, drag-drop layout, timers, statuses & preferences for current user/session."""
+    sid = _sanitize_session_id(session_id)
+    if not sid:
+        return payload
+    raw_update = payload.model_dump(exclude_none=True)
+    saved = auth_manager.save_user_state(sid, raw_update)
+    return UserStatePayload.model_validate(saved)
 
 
 def _get_checklist_file(session_id: Optional[str]) -> Path:
