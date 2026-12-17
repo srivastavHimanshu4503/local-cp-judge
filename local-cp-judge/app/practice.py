@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html as html_lib
 import json
+import os
 import re
 import threading
 import urllib.error
@@ -115,6 +116,7 @@ class PracticeRegistry:
         self._folder_stats: dict[str, tuple[int, int]] = {}
         self._cf_cache: Optional[dict[str, Any]] = None
         self._cses_cache: Optional[dict[str, dict[str, str]]] = None
+        self._scan_lock = threading.RLock()
         self._initialized = False
 
     def get_settings(self) -> PracticeSettings:
@@ -267,7 +269,11 @@ class PracticeRegistry:
             )
         return items
 
-    def _index_cph_prob_files(self, root_dir: Path) -> dict[str, dict[str, Any]]:
+    def _index_cph_prob_files(
+        self,
+        root_dir: Path,
+        prob_files: Optional[list[Path]] = None,
+    ) -> dict[str, dict[str, Any]]:
         """
         Builds a lookup map of all VS Code CPH .prob files beneath root_dir without modifying anything.
         """
@@ -275,10 +281,21 @@ class PracticeRegistry:
         by_filename: dict[str, dict[str, Any]] = {}
         by_stem: dict[str, dict[str, Any]] = {}
 
-        try:
-            prob_files = list(root_dir.rglob("*.prob"))
-        except Exception:
+        if prob_files is None:
             prob_files = []
+            try:
+                skip_non_cph = SKIP_SCAN_DIRS - {".cph"}
+                for dirpath, dirnames, filenames in os.walk(root_dir):
+                    dirnames[:] = [
+                        d for d in dirnames
+                        if d not in skip_non_cph and (d == ".cph" or not d.startswith("."))
+                    ]
+                    dp = Path(dirpath)
+                    for fn in filenames:
+                        if fn.endswith(".prob"):
+                            prob_files.append(dp / fn)
+            except Exception:
+                prob_files = []
 
         for pf in prob_files:
             if not pf.is_file() or is_ignored_path(pf):
@@ -510,143 +527,159 @@ class PracticeRegistry:
 
     def rescan_all(self) -> list[ContestMeta]:
         """Scans all linked local CP practice folders and builds ContestMeta sheets cleanly."""
-        self._sheets_by_id = {}
-        self._folder_stats = {}
-        cf_cache = self._load_cf_cache()
-        cses_cache = self._load_cses_cache()
-        templates_dir = self.base_dir / "templates"
+        with self._scan_lock:
+            new_sheets_by_id: dict[str, ContestMeta] = {}
+            new_folder_stats: dict[str, tuple[int, int]] = {}
+            cf_cache = self._load_cf_cache()
+            cses_cache = self._load_cses_cache()
+            templates_dir = self.base_dir / "templates"
+            skip_non_cph = SKIP_SCAN_DIRS - {".cph"}
 
-        for raw_root in self.get_linked_paths():
-            root_dir = Path(raw_root)
-            if not root_dir.exists() or not root_dir.is_dir():
-                continue
-
-            resolved_root = root_dir.resolve()
-            root_slug = _slugify(resolved_root.name)
-            prob_index = self._index_cph_prob_files(resolved_root)
-
-            sheet_dirs: list[Path] = []
-            for d in resolved_root.rglob("*"):
-                if not d.is_dir():
+            for raw_root in self.get_linked_paths():
+                root_dir = Path(raw_root)
+                if not root_dir.exists() or not root_dir.is_dir():
                     continue
-                if any(part in SKIP_SCAN_DIRS or part.startswith(".") for part in d.relative_to(resolved_root).parts):
-                    continue
-                has_code = any(
-                    f.is_file() and not is_ignored_path(f) and f.suffix.lower() in CODE_EXT_TO_LANG
-                    for f in d.iterdir()
-                )
-                if has_code:
-                    sheet_dirs.append(d)
 
-            sheet_dirs.sort(key=lambda d: natural_sort_key(str(d.relative_to(resolved_root))))
+                resolved_root = root_dir.resolve()
+                root_slug = _slugify(resolved_root.name)
 
-            root_sheets = 0
-            root_problems = 0
-
-            for sheet_dir in sheet_dirs:
-                rel_parts = sheet_dir.relative_to(resolved_root).parts
-                sheet_id = PRACTICE_PREFIX + root_slug + "--" + "--".join(_slugify(p) for p in rel_parts)
-                sheet_title = " / ".join(rel_parts)
-
-                grouped: dict[str, dict[str, Any]] = {}
-                for f in sorted(sheet_dir.iterdir(), key=lambda x: natural_sort_key(x.name)):
-                    if not f.is_file() or is_ignored_path(f):
+                # Walk tree once, pruning .git / node_modules / hidden dirs while still collecting .cph/*.prob
+                prob_files: list[Path] = []
+                sheet_dirs: list[Path] = []
+                for dirpath, dirnames, filenames in os.walk(resolved_root):
+                    dirnames[:] = [
+                        d for d in dirnames
+                        if d not in skip_non_cph and (d == ".cph" or not d.startswith("."))
+                    ]
+                    dp = Path(dirpath)
+                    if dp.name == ".cph":
+                        for fn in filenames:
+                            if fn.endswith(".prob"):
+                                prob_files.append(dp / fn)
                         continue
-                    lang = CODE_EXT_TO_LANG.get(f.suffix.lower())
-                    if not lang:
-                        continue
-                    key = f.stem.lower()
-                    bucket = grouped.setdefault(key, {"stem": f.stem, "files": []})
-                    bucket["files"].append((lang, f))
+                    has_code = False
+                    for fn in filenames:
+                        if fn.endswith(".prob"):
+                            prob_files.append(dp / fn)
+                        elif not has_code and Path(fn).suffix.lower() in CODE_EXT_TO_LANG:
+                            fpath = dp / fn
+                            if not is_ignored_path(fpath) and fpath.is_file():
+                                has_code = True
+                    if has_code and dp != resolved_root:
+                        sheet_dirs.append(dp)
 
-                problems: list[ProblemMeta] = []
-                used_prob_ids: set[str] = set()
-                for _, info in sorted(grouped.items(), key=lambda kv: natural_sort_key(kv[1]["stem"])):
-                    stem: str = info["stem"]
-                    lang_files: list[tuple[str, Path]] = info["files"]
-                    base_prob_id = _slugify_problem_id(stem)
-                    prob_id = base_prob_id
-                    suffix_idx = 2
-                    while prob_id.lower() in used_prob_ids:
-                        prob_id = f"{base_prob_id}-{suffix_idx}"
-                        suffix_idx += 1
-                    used_prob_ids.add(prob_id.lower())
+                prob_index = self._index_cph_prob_files(resolved_root, prob_files=prob_files)
+                sheet_dirs.sort(key=lambda d: natural_sort_key(str(d.relative_to(resolved_root))))
 
-                    source_file_map: dict[str, str] = {}
-                    ref_files: list[str] = []
-                    lang_priority = {"cpp": 0, "python": 1, "java": 2}
-                    lang_files.sort(key=lambda lf: lang_priority.get(lf[0], 9))
-                    default_lang = lang_files[0][0]
+                root_sheets = 0
+                root_problems = 0
 
-                    for lang, fpath in lang_files:
-                        if lang not in source_file_map:
-                            source_file_map[lang] = str(fpath.resolve())
-                        ref_files.append(fpath.name)
+                for sheet_dir in sheet_dirs:
+                    rel_parts = sheet_dir.relative_to(resolved_root).parts
+                    sheet_id = PRACTICE_PREFIX + root_slug + "--" + "--".join(_slugify(p) for p in rel_parts)
+                    sheet_title = " / ".join(rel_parts)
 
-                    prob_data = self._lookup_prob_data(prob_index, [lf[1] for lf in lang_files], stem)
-                    ident = self._parse_problem_identity(stem, rel_parts, prob_data, cf_cache, cses_cache)
+                    grouped: dict[str, dict[str, Any]] = {}
+                    for f in sorted(sheet_dir.iterdir(), key=lambda x: natural_sort_key(x.name)):
+                        if not f.is_file() or is_ignored_path(f):
+                            continue
+                        lang = CODE_EXT_TO_LANG.get(f.suffix.lower())
+                        if not lang:
+                            continue
+                        key = f.stem.lower()
+                        bucket = grouped.setdefault(key, {"stem": f.stem, "files": []})
+                        bucket["files"].append((lang, f))
 
-                    cache_prob_dir = self.cache_dir / sheet_id / prob_id
-                    sample_count = self._sync_sample_cache(cache_prob_dir, prob_data)
-                    secret_count = len(get_problem_test_cases(cache_prob_dir, suite="secret"))
-                    has_cached_stmt = (cache_prob_dir / "statement.html").exists()
+                    problems: list[ProblemMeta] = []
+                    used_prob_ids: set[str] = set()
+                    for _, info in sorted(grouped.items(), key=lambda kv: natural_sort_key(kv[1]["stem"])):
+                        stem: str = info["stem"]
+                        lang_files: list[tuple[str, Path]] = info["files"]
+                        base_prob_id = _slugify_problem_id(stem)
+                        prob_id = base_prob_id
+                        suffix_idx = 2
+                        while prob_id.lower() in used_prob_ids:
+                            prob_id = f"{base_prob_id}-{suffix_idx}"
+                            suffix_idx += 1
+                        used_prob_ids.add(prob_id.lower())
 
-                    time_limit_sec = float(prob_data["time_limit_sec"]) if prob_data else 2.0
-                    memory_limit_mb = int(prob_data["memory_limit_mb"]) if prob_data else 1024
+                        source_file_map: dict[str, str] = {}
+                        ref_files: list[str] = []
+                        lang_priority = {"cpp": 0, "python": 1, "java": 2}
+                        lang_files.sort(key=lambda lf: lang_priority.get(lf[0], 9))
+                        default_lang = lang_files[0][0]
 
-                    problems.append(
-                        ProblemMeta(
-                            problem_id=prob_id,
-                            short_name=ident["short_name"],
-                            name=ident["name"],
-                            time_limit_sec=time_limit_sec,
-                            memory_limit_mb=memory_limit_mb,
-                            color="#3b82f6" if ident["platform"] == "codeforces" else "#10b981",
-                            has_pdf=False,
-                            has_statement=True,
-                            statement_type="html",
-                            sample_count=sample_count,
-                            secret_count=secret_count,
-                            workspace_dir=str(cache_prob_dir.resolve()),
-                            files={
-                                "python": str((templates_dir / "python_template.py").resolve()),
-                                "java": str((templates_dir / "java_template.java").resolve()),
-                                "cpp": str((templates_dir / "cpp_template.cpp").resolve()),
-                            },
-                            reference_submissions={"accepted": ref_files},
+                        for lang, fpath in lang_files:
+                            if lang not in source_file_map:
+                                source_file_map[lang] = str(fpath.resolve())
+                            ref_files.append(fpath.name)
+
+                        prob_data = self._lookup_prob_data(prob_index, [lf[1] for lf in lang_files], stem)
+                        ident = self._parse_problem_identity(stem, rel_parts, prob_data, cf_cache, cses_cache)
+
+                        cache_prob_dir = self.cache_dir / sheet_id / prob_id
+                        sample_count = self._sync_sample_cache(cache_prob_dir, prob_data)
+                        secret_count = len(get_problem_test_cases(cache_prob_dir, suite="secret"))
+                        has_cached_stmt = (cache_prob_dir / "statement.html").exists()
+
+                        time_limit_sec = float(prob_data["time_limit_sec"]) if prob_data else 2.0
+                        memory_limit_mb = int(prob_data["memory_limit_mb"]) if prob_data else 1024
+
+                        problems.append(
+                            ProblemMeta(
+                                problem_id=prob_id,
+                                short_name=ident["short_name"],
+                                name=ident["name"],
+                                time_limit_sec=time_limit_sec,
+                                memory_limit_mb=memory_limit_mb,
+                                color="#3b82f6" if ident["platform"] == "codeforces" else "#10b981",
+                                has_pdf=False,
+                                has_statement=True,
+                                statement_type="html",
+                                sample_count=sample_count,
+                                secret_count=secret_count,
+                                workspace_dir=str(cache_prob_dir.resolve()),
+                                files={
+                                    "python": str((templates_dir / "python_template.py").resolve()),
+                                    "java": str((templates_dir / "java_template.java").resolve()),
+                                    "cpp": str((templates_dir / "cpp_template.cpp").resolve()),
+                                },
+                                reference_submissions={"accepted": ref_files},
+                                is_practice=True,
+                                practice_root=str(resolved_root),
+                                source_file_map=source_file_map,
+                                default_lang=default_lang,
+                                platform=ident["platform"],
+                                external_url=ident["external_url"],
+                                rating=ident["rating"],
+                                tags=ident["tags"],
+                                cf_contest_id=ident.get("cf_contest_id"),
+                                cf_index=ident.get("cf_index"),
+                                cf_submit_url=ident.get("cf_submit_url"),
+                                has_cached_statement=has_cached_stmt,
+                            )
+                        )
+
+                    if problems:
+                        sheet_meta = ContestMeta(
+                            contest_id=sheet_id,
+                            title=sheet_title,
+                            created_at=datetime.now(timezone.utc).isoformat(),
                             is_practice=True,
                             practice_root=str(resolved_root),
-                            source_file_map=source_file_map,
-                            default_lang=default_lang,
-                            platform=ident["platform"],
-                            external_url=ident["external_url"],
-                            rating=ident["rating"],
-                            tags=ident["tags"],
-                            cf_contest_id=ident.get("cf_contest_id"),
-                            cf_index=ident.get("cf_index"),
-                            cf_submit_url=ident.get("cf_submit_url"),
-                            has_cached_statement=has_cached_stmt,
+                            sheet_path=str(sheet_dir.resolve()),
+                            problems=problems,
                         )
-                    )
+                        new_sheets_by_id[sheet_id] = sheet_meta
+                        root_sheets += 1
+                        root_problems += len(problems)
 
-                if problems:
-                    sheet_meta = ContestMeta(
-                        contest_id=sheet_id,
-                        title=sheet_title,
-                        created_at=datetime.now(timezone.utc).isoformat(),
-                        is_practice=True,
-                        practice_root=str(resolved_root),
-                        sheet_path=str(sheet_dir.resolve()),
-                        problems=problems,
-                    )
-                    self._sheets_by_id[sheet_id] = sheet_meta
-                    root_sheets += 1
-                    root_problems += len(problems)
+                new_folder_stats[str(resolved_root).lower()] = (root_sheets, root_problems)
 
-            self._folder_stats[str(resolved_root).lower()] = (root_sheets, root_problems)
-
-        self._initialized = True
-        return self.list_sheets()
+            self._sheets_by_id = new_sheets_by_id
+            self._folder_stats = new_folder_stats
+            self._initialized = True
+            return self.list_sheets()
 
     def list_sheets(self) -> list[ContestMeta]:
         self.ensure_scanned()
