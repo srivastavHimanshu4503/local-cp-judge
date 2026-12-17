@@ -140,11 +140,13 @@ const elements = {
   btnModePractice: document.getElementById("btn-mode-practice"),
   btnModeContest: document.getElementById("btn-mode-contest"),
   contestTimer: document.getElementById("contest-timer"),
+  contestTimerTag: document.getElementById("contest-timer-tag"),
   btnTimerBreakdown: document.getElementById("btn-timer-breakdown"),
   timerDisplay: document.getElementById("timer-display"),
   questionTimerSegment: document.getElementById("question-timer-segment"),
   questionTimerLabel: document.getElementById("question-timer-label"),
   questionTimerDisplay: document.getElementById("question-timer-display"),
+  contestScorePill: document.getElementById("contest-score-pill"),
   btnTimerToggle: document.getElementById("btn-timer-toggle"),
   timerToggleIcon: document.getElementById("timer-toggle-icon"),
   btnTimerReset: document.getElementById("btn-timer-reset"),
@@ -153,10 +155,25 @@ const elements = {
   timerBreakdownModal: document.getElementById("timer-breakdown-modal"),
   btnCloseTimerModal: document.getElementById("btn-close-timer-modal"),
   timerModalTitle: document.getElementById("timer-modal-title"),
+  vcEndedBanner: document.getElementById("vc-ended-banner"),
+  vcEndedTitle: document.getElementById("vc-ended-title"),
+  vcEndedSubtitle: document.getElementById("vc-ended-subtitle"),
+  btnVcUpsolve: document.getElementById("btn-vc-upsolve"),
+  vcSetupBar: document.getElementById("vc-setup-bar"),
+  vcPresetBtns: Array.from(document.querySelectorAll("[data-vc-minutes]")),
+  vcCustomMinutes: document.getElementById("vc-custom-minutes"),
+  vcPenaltySelect: document.getElementById("vc-penalty-select"),
   modalContestTotal: document.getElementById("modal-contest-total"),
+  modalContestClockLabel: document.getElementById("modal-contest-clock-label"),
   modalQuestionsSum: document.getElementById("modal-questions-sum"),
   modalSolvedProgress: document.getElementById("modal-solved-progress"),
+  modalVcPenalty: document.getElementById("modal-vc-penalty"),
+  vcScoreboardHint: document.getElementById("vc-scoreboard-hint"),
+  vcScoreboardStrip: document.getElementById("vc-scoreboard-strip"),
   timerBreakdownList: document.getElementById("timer-breakdown-list"),
+  btnVcStartPause: document.getElementById("btn-vc-start-pause"),
+  vcStartPauseLabel: document.getElementById("vc-start-pause-label"),
+  btnVcFinish: document.getElementById("btn-vc-finish"),
   btnResetContestTimer: document.getElementById("btn-reset-contest-timer"),
 
   // Contest Completion Checklist Modal
@@ -2006,7 +2023,12 @@ function ensureContestTimer(contestId = state.activeContestId) {
   if (!state.timer.contests[contestId] || typeof state.timer.contests[contestId] !== "object") {
     state.timer.contests[contestId] = {
       contestElapsedSec: 0,
+      countdownTargetSec: state.timer.countdownTargetSec,
       countdownRemainingSec: state.timer.countdownTargetSec,
+      penaltyRule: "icpc",
+      ended: false,
+      endedReason: null,
+      endedAtSec: null,
       completed: false,
       completedAtSec: null,
       problems: {},
@@ -2014,7 +2036,14 @@ function ensureContestTimer(contestId = state.activeContestId) {
   }
   const cTimer = state.timer.contests[contestId];
   if (typeof cTimer.contestElapsedSec !== "number") cTimer.contestElapsedSec = 0;
-  if (typeof cTimer.countdownRemainingSec !== "number") cTimer.countdownRemainingSec = state.timer.countdownTargetSec;
+  if (typeof cTimer.countdownTargetSec !== "number" || cTimer.countdownTargetSec < 60) {
+    cTimer.countdownTargetSec = state.timer.countdownTargetSec;
+  }
+  if (typeof cTimer.countdownRemainingSec !== "number") cTimer.countdownRemainingSec = cTimer.countdownTargetSec;
+  if (cTimer.penaltyRule !== "icpc" && cTimer.penaltyRule !== "none") cTimer.penaltyRule = "icpc";
+  if (typeof cTimer.ended !== "boolean") cTimer.ended = false;
+  if (cTimer.endedReason === undefined) cTimer.endedReason = null;
+  if (cTimer.endedAtSec === undefined) cTimer.endedAtSec = null;
   if (!cTimer.problems || typeof cTimer.problems !== "object") cTimer.problems = {};
   return cTimer;
 }
@@ -2028,9 +2057,69 @@ function ensureProblemTimer(contestId = state.activeContestId, problemId = state
       solved: false,
       solvedAtSec: null,
       contestAtSolveSec: null,
+      wrongAttempts: 0,
+      lastAttemptVerdict: null,
     };
   }
-  return cTimer.problems[problemId];
+  const pTimer = cTimer.problems[problemId];
+  if (typeof pTimer.wrongAttempts !== "number" || pTimer.wrongAttempts < 0) pTimer.wrongAttempts = 0;
+  if (pTimer.lastAttemptVerdict === undefined) pTimer.lastAttemptVerdict = null;
+  return pTimer;
+}
+
+function getContestProblemsForTimer(contestId = state.activeContestId) {
+  const contestMeta = state.contestMeta && state.contestMeta.contest_id === contestId
+    ? state.contestMeta
+    : (state.contests || []).find((c) => c.contest_id === contestId);
+  return contestMeta && Array.isArray(contestMeta.problems) ? contestMeta.problems : [];
+}
+
+function computeVirtualContestStats(contestId = state.activeContestId) {
+  const cTimer = contestId ? ensureContestTimer(contestId) : null;
+  const problems = getContestProblemsForTimer(contestId);
+  const penaltyPerWrong = !cTimer || cTimer.penaltyRule !== "none" ? 20 : 0;
+
+  let solvedCount = 0;
+  let totalPenaltyMin = 0;
+  let totalWrongAttempts = 0;
+  let questionSumSec = 0;
+
+  problems.forEach((p) => {
+    const pTimer = ensureProblemTimer(contestId, p.problem_id);
+    questionSumSec += Number(pTimer.elapsedSec || 0);
+    const wrong = Number(pTimer.wrongAttempts || 0);
+    totalWrongAttempts += wrong;
+    if (pTimer.solved) {
+      solvedCount++;
+      const solveMin = Math.floor(Math.max(0, Number(pTimer.contestAtSolveSec || 0)) / 60);
+      totalPenaltyMin += solveMin + (wrong * penaltyPerWrong);
+    }
+  });
+
+  return {
+    totalProblems: problems.length,
+    solvedCount,
+    totalPenaltyMin,
+    totalWrongAttempts,
+    questionSumSec,
+    penaltyPerWrong,
+  };
+}
+
+function recordWrongAttemptInTimer(contestId, problemId, verdict) {
+  if (!contestId || !problemId || state.timer.mode !== "contest") return;
+  if (!verdict || verdict === "AC" || verdict === "CE") return;
+  const cTimer = ensureContestTimer(contestId);
+  const pTimer = ensureProblemTimer(contestId, problemId);
+  if (!cTimer || !pTimer || pTimer.solved || cTimer.ended) return;
+
+  pTimer.wrongAttempts = Number(pTimer.wrongAttempts || 0) + 1;
+  pTimer.lastAttemptVerdict = verdict;
+  saveTimersMap();
+  updateTimerDisplay();
+  if (elements.timerBreakdownModal && elements.timerBreakdownModal.style.display === "flex") {
+    renderTimerBreakdownModal();
+  }
 }
 
 function syncContestSolvedFromStatuses() {
@@ -2061,24 +2150,29 @@ function markProblemSolvedInTimer(contestId, problemId) {
   if (!contestId || !problemId) return;
   const cTimer = ensureContestTimer(contestId);
   const pTimer = ensureProblemTimer(contestId, problemId);
+  // Preserve frozen standings if the virtual contest round already ended
+  if (cTimer.ended && state.timer.mode === "contest") return;
+
   if (!pTimer.solved) {
     pTimer.solved = true;
     pTimer.solvedAtSec = pTimer.elapsedSec;
     pTimer.contestAtSolveSec = cTimer.contestElapsedSec;
+    pTimer.lastAttemptVerdict = "AC";
   }
 
-  const contestMeta = state.contestMeta && state.contestMeta.contest_id === contestId
-    ? state.contestMeta
-    : (state.contests || []).find((c) => c.contest_id === contestId);
-
-  if (contestMeta && Array.isArray(contestMeta.problems) && contestMeta.problems.length > 0) {
-    const everySolved = contestMeta.problems.every((p) => {
+  const problems = getContestProblemsForTimer(contestId);
+  if (problems.length > 0) {
+    const everySolved = problems.every((p) => {
       const pt = ensureProblemTimer(contestId, p.problem_id);
       return Boolean(pt && pt.solved);
     });
     cTimer.completed = everySolved;
     if (everySolved) {
       cTimer.completedAtSec = cTimer.contestElapsedSec;
+      if (state.timer.mode === "contest") {
+        finishContestRound("all_solved", { contestId });
+        return;
+      }
       if (state.timer.isRunning && contestId === state.activeContestId) {
         pauseTimer();
       }
@@ -2141,6 +2235,43 @@ function initTimer() {
   if (elements.btnResetContestTimer) {
     elements.btnResetContestTimer.addEventListener("click", () => resetContestTimer());
   }
+  if (elements.contestScorePill) {
+    elements.contestScorePill.addEventListener("click", openTimerBreakdownModal);
+  }
+  if (elements.btnVcStartPause) {
+    elements.btnVcStartPause.addEventListener("click", () => {
+      toggleTimer();
+      renderTimerBreakdownModal();
+    });
+  }
+  if (elements.btnVcFinish) {
+    elements.btnVcFinish.addEventListener("click", () => {
+      if (confirm("Finish this Virtual Contest round now and freeze final standings?")) {
+        finishContestRound("finished");
+      }
+    });
+  }
+  if (elements.btnVcUpsolve) {
+    elements.btnVcUpsolve.addEventListener("click", switchToUpsolveMode);
+  }
+  if (elements.vcPresetBtns && elements.vcPresetBtns.length > 0) {
+    elements.vcPresetBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mins = parseInt(btn.dataset.vcMinutes || "120", 10);
+        applyContestDurationMinutes(mins);
+      });
+    });
+  }
+  if (elements.vcCustomMinutes) {
+    elements.vcCustomMinutes.addEventListener("change", () => {
+      applyContestDurationMinutes(parseInt(elements.vcCustomMinutes.value || "120", 10));
+    });
+  }
+  if (elements.vcPenaltySelect) {
+    elements.vcPenaltySelect.addEventListener("change", () => {
+      setContestPenaltyRule(elements.vcPenaltySelect.value);
+    });
+  }
 
   window.addEventListener("beforeunload", () => {
     saveTimersMap();
@@ -2161,8 +2292,12 @@ function toggleTimer() {
 function startTimer() {
   if (state.timer.isRunning || !state.activeContestId) return;
   const cTimer = ensureContestTimer(state.activeContestId);
-  if (cTimer && cTimer.completed) {
-    openTimerBreakdownModal();
+  if (cTimer && (cTimer.completed || (state.timer.mode === "contest" && (cTimer.ended || cTimer.countdownRemainingSec <= 0)))) {
+    if (state.timer.mode === "contest" && !cTimer.ended && cTimer.countdownRemainingSec <= 0) {
+      finishContestRound("timeout");
+    } else {
+      openTimerBreakdownModal();
+    }
     return;
   }
   if (state.activeProblemId) {
@@ -2184,20 +2319,21 @@ function startTimer() {
         activeContestTimer.contestElapsedSec++;
       }
     } else {
-      if (!activeContestTimer.completed) {
+      if (!activeContestTimer.completed && !activeContestTimer.ended) {
         activeContestTimer.contestElapsedSec++;
       }
-      if (activeContestTimer.countdownRemainingSec > 0) {
+      if (activeContestTimer.countdownRemainingSec > 1) {
         activeContestTimer.countdownRemainingSec--;
       } else {
-        pauseTimer();
-        alert("2h Contest countdown reached 00:00:00!");
+        activeContestTimer.countdownRemainingSec = 0;
+        finishContestRound("timeout");
+        return;
       }
     }
 
     if (state.activeProblemId) {
       const pTimer = ensureProblemTimer(state.activeContestId, state.activeProblemId);
-      if (pTimer && !pTimer.solved) {
+      if (pTimer && !pTimer.solved && !(state.timer.mode === "contest" && activeContestTimer.ended)) {
         pTimer.elapsedSec++;
       }
     }
@@ -2208,6 +2344,59 @@ function startTimer() {
       renderTimerBreakdownModal();
     }
   }, 1000);
+}
+
+function finishContestRound(reason = "finished", { contestId = state.activeContestId, openModal = true } = {}) {
+  if (!contestId) return;
+  const cTimer = ensureContestTimer(contestId);
+  cTimer.ended = true;
+  cTimer.endedReason = reason;
+  cTimer.endedAtSec = cTimer.contestElapsedSec;
+  if (state.timer.isRunning && contestId === state.activeContestId) {
+    pauseTimer();
+  }
+  saveTimersMap();
+  updateTimerDisplay();
+  if (openModal && contestId === state.activeContestId) {
+    openTimerBreakdownModal();
+  } else if (elements.timerBreakdownModal && elements.timerBreakdownModal.style.display === "flex") {
+    renderTimerBreakdownModal();
+  }
+}
+
+function applyContestDurationMinutes(rawMinutes, contestId = state.activeContestId) {
+  if (!contestId) return;
+  const mins = Math.max(1, Math.min(600, Math.round(Number(rawMinutes) || 120)));
+  const targetSec = mins * 60;
+  const cTimer = ensureContestTimer(contestId);
+  if (cTimer.ended && cTimer.endedReason === "timeout") {
+    return;
+  }
+  cTimer.countdownTargetSec = targetSec;
+  cTimer.countdownRemainingSec = Math.max(0, targetSec - cTimer.contestElapsedSec);
+  saveTimersMap();
+  updateTimerDisplay();
+  if (elements.timerBreakdownModal && elements.timerBreakdownModal.style.display === "flex") {
+    renderTimerBreakdownModal();
+  }
+}
+
+function setContestPenaltyRule(rule, contestId = state.activeContestId) {
+  if (!contestId) return;
+  const cTimer = ensureContestTimer(contestId);
+  cTimer.penaltyRule = rule === "none" ? "none" : "icpc";
+  saveTimersMap();
+  updateTimerDisplay();
+  if (elements.timerBreakdownModal && elements.timerBreakdownModal.style.display === "flex") {
+    renderTimerBreakdownModal();
+  }
+}
+
+function switchToUpsolveMode() {
+  setContestMode("practice");
+  if (elements.timerBreakdownModal) {
+    elements.timerBreakdownModal.style.display = "none";
+  }
 }
 
 function pauseTimer() {
@@ -2228,8 +2417,15 @@ function resetQuestionTimer(contestId = state.activeContestId, problemId = state
   pTimer.solved = false;
   pTimer.solvedAtSec = null;
   pTimer.contestAtSolveSec = null;
+  pTimer.wrongAttempts = 0;
+  pTimer.lastAttemptVerdict = null;
   cTimer.completed = false;
   cTimer.completedAtSec = null;
+  if (cTimer.endedReason === "all_solved") {
+    cTimer.ended = false;
+    cTimer.endedReason = null;
+    cTimer.endedAtSec = null;
+  }
   saveTimersMap();
   updateTimerDisplay();
   if (elements.timerBreakdownModal && elements.timerBreakdownModal.style.display === "flex") {
@@ -2244,13 +2440,21 @@ function resetActiveQuestionTimer() {
 
 function resetContestTimer(contestId = state.activeContestId) {
   if (!contestId) return;
-  if (!confirm("Reset the Contest Timer and all individual question timers for this contest?")) {
+  if (!confirm("Reset the Virtual Contest Timer, penalty count, and all individual question timers for this contest?")) {
     return;
   }
+  const prev = ensureContestTimer(contestId);
+  const keptTarget = prev ? prev.countdownTargetSec : state.timer.countdownTargetSec;
+  const keptRule = prev ? prev.penaltyRule : "icpc";
   pauseTimer();
   state.timer.contests[contestId] = {
     contestElapsedSec: 0,
-    countdownRemainingSec: state.timer.countdownTargetSec,
+    countdownTargetSec: keptTarget,
+    countdownRemainingSec: keptTarget,
+    penaltyRule: keptRule,
+    ended: false,
+    endedReason: null,
+    endedAtSec: null,
     completed: false,
     completedAtSec: null,
     problems: {},
@@ -2264,6 +2468,7 @@ function resetContestTimer(contestId = state.activeContestId) {
 
 function applyContestModeVisibility() {
   const isContest = state.timer.mode === "contest";
+  const cTimer = state.activeContestId ? ensureContestTimer(state.activeContestId) : null;
   if (elements.btnModePractice) {
     elements.btnModePractice.classList.toggle("active", !isContest);
   }
@@ -2271,7 +2476,8 @@ function applyContestModeVisibility() {
     elements.btnModeContest.classList.toggle("active", isContest);
   }
   if (elements.timerModeBadge) {
-    elements.timerModeBadge.textContent = isContest ? "Mode: 2h Contest" : "Mode: Practice";
+    const targetMins = cTimer ? Math.round((cTimer.countdownTargetSec || 7200) / 60) : 120;
+    elements.timerModeBadge.textContent = isContest ? `Mode: Virtual (${targetMins}m)` : "Mode: Practice";
   }
   if (elements.btnLeftTabSolution) {
     elements.btnLeftTabSolution.style.display = isContest ? "none" : "inline-flex";
@@ -2308,10 +2514,24 @@ function updateTimerDisplay() {
   const pTimer = (state.activeContestId && state.activeProblemId)
     ? ensureProblemTimer(state.activeContestId, state.activeProblemId)
     : null;
+  const isContest = state.timer.mode === "contest";
+
+  if (elements.contestTimerTag) {
+    if (isContest) {
+      elements.contestTimerTag.textContent = cTimer && cTimer.ended ? "Ended" : "Virtual";
+    } else {
+      elements.contestTimerTag.textContent = "Contest";
+    }
+  }
+
+  if (elements.timerModeBadge) {
+    const targetMins = cTimer ? Math.round((cTimer.countdownTargetSec || 7200) / 60) : 120;
+    elements.timerModeBadge.textContent = isContest ? `Mode: Virtual (${targetMins}m)` : "Mode: Practice";
+  }
 
   if (elements.timerDisplay) {
     const shownContestSec = cTimer
-      ? (state.timer.mode === "contest" ? cTimer.countdownRemainingSec : cTimer.contestElapsedSec)
+      ? (isContest ? cTimer.countdownRemainingSec : cTimer.contestElapsedSec)
       : 0;
     elements.timerDisplay.textContent = formatDuration(shownContestSec, true);
   }
@@ -2330,9 +2550,20 @@ function updateTimerDisplay() {
     elements.questionTimerSegment.classList.toggle("is-solved", Boolean(pTimer && pTimer.solved));
   }
 
+  if (elements.contestScorePill) {
+    const showScorePill = Boolean(state.activeContestId && (isContest || (cTimer && cTimer.ended)));
+    elements.contestScorePill.style.display = showScorePill ? "inline-flex" : "none";
+    if (showScorePill) {
+      const stats = computeVirtualContestStats(state.activeContestId);
+      const statusSuffix = cTimer && cTimer.ended ? " ✓" : "";
+      elements.contestScorePill.textContent = `${stats.solvedCount}/${stats.totalProblems} · ${stats.totalPenaltyMin}m${statusSuffix}`;
+    }
+  }
+
   if (elements.contestTimer) {
     elements.contestTimer.classList.toggle("is-completed", Boolean(cTimer && cTimer.completed));
-    if (cTimer && state.timer.mode === "contest") {
+    elements.contestTimer.classList.toggle("is-ended", Boolean(cTimer && cTimer.ended));
+    if (cTimer && isContest && !cTimer.ended && !cTimer.completed) {
       const rem = cTimer.countdownRemainingSec;
       if (rem < 300) {
         elements.contestTimer.classList.add("danger");
@@ -2359,40 +2590,142 @@ function openTimerBreakdownModal() {
 function renderTimerBreakdownModal() {
   if (!elements.timerBreakdownList || !state.activeContestId) return;
   const cTimer = ensureContestTimer(state.activeContestId);
-  const problems = (state.contestMeta && Array.isArray(state.contestMeta.problems))
-    ? state.contestMeta.problems
-    : [];
+  const problems = getContestProblemsForTimer(state.activeContestId);
+  const stats = computeVirtualContestStats(state.activeContestId);
+  const isContest = state.timer.mode === "contest";
+  const targetMins = Math.round((cTimer.countdownTargetSec || 7200) / 60);
 
   if (elements.timerModalTitle) {
     const title = state.contestMeta ? state.contestMeta.title : state.activeContestId;
-    elements.timerModalTitle.textContent = `Time Breakdown — ${title}`;
+    elements.timerModalTitle.textContent = `${isContest ? "Virtual Contest" : "Time Breakdown"} — ${title}`;
   }
 
-  let qSum = 0;
-  let solvedCount = 0;
-  problems.forEach((p) => {
-    const pTimer = ensureProblemTimer(state.activeContestId, p.problem_id);
-    qSum += Number(pTimer.elapsedSec || 0);
-    if (pTimer.solved) solvedCount++;
-  });
+  // Ended / Completed summary banner
+  if (elements.vcEndedBanner) {
+    const showBanner = Boolean(cTimer.ended || cTimer.completed);
+    elements.vcEndedBanner.style.display = showBanner ? "flex" : "none";
+    elements.vcEndedBanner.classList.toggle("is-timeout", cTimer.endedReason === "timeout");
+    if (showBanner && elements.vcEndedTitle && elements.vcEndedSubtitle) {
+      if (cTimer.endedReason === "timeout") {
+        elements.vcEndedTitle.textContent = "Time Up — Virtual Contest Ended";
+      } else if (cTimer.endedReason === "all_solved" || cTimer.completed) {
+        elements.vcEndedTitle.textContent = "All Problems Solved — Round Complete!";
+      } else {
+        elements.vcEndedTitle.textContent = "Virtual Contest Finished";
+      }
+      elements.vcEndedSubtitle.textContent =
+        `Final Score: ${stats.solvedCount} / ${stats.totalProblems} Solved • ${stats.totalPenaltyMin} min ICPC penalty (${stats.totalWrongAttempts} wrong submit${stats.totalWrongAttempts === 1 ? "" : "s"}).`;
+    }
+    if (elements.btnVcUpsolve) {
+      elements.btnVcUpsolve.style.display = isContest ? "inline-flex" : "none";
+    }
+  }
 
+  // Setup presets & penalty rule controls
+  if (elements.vcSetupBar) {
+    const roundLocked = Boolean(cTimer.ended);
+    if (elements.vcPresetBtns) {
+      elements.vcPresetBtns.forEach((btn) => {
+        const mins = parseInt(btn.dataset.vcMinutes || "0", 10);
+        btn.classList.toggle("active", mins === targetMins);
+        btn.disabled = roundLocked;
+      });
+    }
+    if (elements.vcCustomMinutes) {
+      elements.vcCustomMinutes.value = String(targetMins);
+      elements.vcCustomMinutes.disabled = roundLocked;
+    }
+    if (elements.vcPenaltySelect) {
+      elements.vcPenaltySelect.value = cTimer.penaltyRule === "none" ? "none" : "icpc";
+      elements.vcPenaltySelect.disabled = roundLocked;
+    }
+  }
+
+  // 4-Card Summary Grid
+  if (elements.modalSolvedProgress) {
+    const suffix = cTimer.completed ? " (ALL AC)" : (cTimer.ended ? " (Ended)" : "");
+    elements.modalSolvedProgress.textContent = `${stats.solvedCount} / ${stats.totalProblems}${suffix}`;
+  }
+  if (elements.modalVcPenalty) {
+    elements.modalVcPenalty.textContent = `${stats.totalPenaltyMin} min`;
+  }
+  if (elements.modalContestClockLabel) {
+    elements.modalContestClockLabel.textContent = isContest ? "Remaining / Elapsed" : "Contest Elapsed";
+  }
   if (elements.modalContestTotal) {
-    elements.modalContestTotal.textContent = formatDuration(cTimer ? cTimer.contestElapsedSec : 0, true);
+    elements.modalContestTotal.textContent = isContest
+      ? `${formatDuration(cTimer.countdownRemainingSec, true)} (${formatDuration(cTimer.contestElapsedSec, false)} used)`
+      : formatDuration(cTimer.contestElapsedSec, true);
   }
   if (elements.modalQuestionsSum) {
-    elements.modalQuestionsSum.textContent = formatDuration(qSum, true);
-  }
-  if (elements.modalSolvedProgress) {
-    const suffix = cTimer && cTimer.completed ? " (Completed!)" : "";
-    elements.modalSolvedProgress.textContent = `${solvedCount} / ${problems.length} Solved${suffix}`;
+    elements.modalQuestionsSum.textContent = formatDuration(stats.questionSumSec, true);
   }
 
+  // Footer controls
+  if (elements.btnVcStartPause && elements.vcStartPauseLabel) {
+    if (cTimer.ended || cTimer.completed) {
+      elements.btnVcStartPause.disabled = true;
+      elements.vcStartPauseLabel.textContent = "Round Ended";
+    } else {
+      elements.btnVcStartPause.disabled = false;
+      elements.vcStartPauseLabel.textContent = state.timer.isRunning ? "Pause" : (cTimer.contestElapsedSec > 0 ? "Resume Round" : "Start Round");
+    }
+  }
+  if (elements.btnVcFinish) {
+    const canFinish = Boolean(isContest && !cTimer.ended && !cTimer.completed && (cTimer.contestElapsedSec > 0 || state.timer.isRunning));
+    elements.btnVcFinish.style.display = canFinish ? "inline-flex" : "none";
+  }
+
+  // Horizontal ICPC Standings Matrix
+  if (elements.vcScoreboardStrip) {
+    elements.vcScoreboardStrip.innerHTML = "";
+    problems.forEach((p) => {
+      const pTimer = ensureProblemTimer(state.activeContestId, p.problem_id);
+      const wrong = Number(pTimer.wrongAttempts || 0);
+      const isSolved = Boolean(pTimer.solved);
+      const isActive = p.problem_id === state.activeProblemId;
+
+      let cellState = "";
+      let scoreStr = ".";
+      let subTime = formatDuration(pTimer.elapsedSec, false);
+
+      if (isSolved) {
+        cellState = " is-ac";
+        scoreStr = wrong > 0 ? `+${wrong}` : "+";
+        const solveMin = Math.floor(Math.max(0, Number(pTimer.contestAtSolveSec || 0)) / 60);
+        subTime = `${solveMin}m`;
+      } else if (wrong > 0) {
+        cellState = " is-wrong";
+        scoreStr = `-${wrong}`;
+      }
+
+      const cell = document.createElement("button");
+      cell.type = "button";
+      cell.className = `vc-cell${cellState}${isActive ? " is-active" : ""}`;
+      cell.title = `Jump to ${p.short_name}. ${p.name}`;
+      cell.innerHTML = `
+        <span class="vc-cell-letter">${escapeHtml(p.short_name)}</span>
+        <span class="vc-cell-score">${escapeHtml(scoreStr)}</span>
+        <span class="vc-cell-time">${escapeHtml(subTime)}</span>
+      `;
+      cell.addEventListener("click", async () => {
+        elements.timerBreakdownModal.style.display = "none";
+        if (p.problem_id !== state.activeProblemId) {
+          await selectProblem(p.problem_id);
+        }
+      });
+      elements.vcScoreboardStrip.appendChild(cell);
+    });
+  }
+
+  // Per-question breakdown list
   elements.timerBreakdownList.innerHTML = "";
   problems.forEach((p) => {
     const pTimer = ensureProblemTimer(state.activeContestId, p.problem_id);
     const statusData = state.problemStatuses[p.problem_id];
     const isActive = p.problem_id === state.activeProblemId;
     const isSolved = Boolean(pTimer.solved);
+    const wrong = Number(pTimer.wrongAttempts || 0);
 
     let badgeHtml = `<span class="verdict-badge verdict-empty">Pending</span>`;
     if (isSolved) {
@@ -2400,6 +2733,10 @@ function renderTimerBreakdownModal() {
     } else if (statusData && statusData.verdict) {
       badgeHtml = `<span class="verdict-badge ${getVerdictClass(statusData.verdict)}">${escapeHtml(statusData.verdict)}</span>`;
     }
+
+    const wrongHtml = wrong > 0
+      ? `<span class="vc-wrong-chip" title="Wrong submissions before AC (+${wrong * stats.penaltyPerWrong}m if solved)">-${wrong}${stats.penaltyPerWrong > 0 ? ` (+${wrong * stats.penaltyPerWrong}m)` : ""}</span>`
+      : "";
 
     const splitText = isSolved && pTimer.contestAtSolveSec !== null && pTimer.contestAtSolveSec !== undefined
       ? `Solved @ ${formatDuration(pTimer.contestAtSolveSec, true)}`
@@ -2412,6 +2749,7 @@ function renderTimerBreakdownModal() {
         <span class="timer-q-letter">${escapeHtml(p.short_name)}</span>
         <span class="timer-q-name">${escapeHtml(p.name)}</span>
         ${badgeHtml}
+        ${wrongHtml}
       </div>
       <div class="timer-q-meta">
         ${splitText ? `<span class="timer-q-split">${escapeHtml(splitText)}</span>` : ""}
@@ -2922,6 +3260,13 @@ async function startJudging(suite) {
   const runCodeSnapshot = getEditorCode();
   const runKind = suite === "all" ? "Submission" : (suite === "custom" ? "My Tests" : "Samples");
 
+  if (suite === "all" && state.timer.mode === "contest" && !state.timer.isRunning && runContestId) {
+    const activeCTimer = ensureContestTimer(runContestId);
+    if (activeCTimer && !activeCTimer.ended && !activeCTimer.completed && activeCTimer.countdownRemainingSec > 0) {
+      startTimer();
+    }
+  }
+
   elements.btnRunSamples.style.display = "none";
   elements.btnJudgeAll.style.display = "none";
   elements.btnStopJudge.style.display = "inline-flex";
@@ -3008,8 +3353,12 @@ async function startJudging(suite) {
     elements.progressStageText.textContent = `Completed — ${summary.passed} of ${summary.total} Passed`;
     renderLeetCodeResult(summary);
     if (executedSuite !== "sample") {
-      if (executedSuite === "all" && summary.overall_verdict === "AC") {
-        markProblemSolvedInTimer(runContestId, runProblemId);
+      if (executedSuite === "all") {
+        if (summary.overall_verdict === "AC") {
+          markProblemSolvedInTimer(runContestId, runProblemId);
+        } else {
+          recordWrongAttemptInTimer(runContestId, runProblemId, summary.overall_verdict);
+        }
       }
       const recorded = recordRunHistory({
         contestId: runContestId,

@@ -95,9 +95,9 @@
       </div>
 
       <div class="contest-timer dual-timer-pill" id="contest-timer">
-        <button type="button" id="btn-timer-breakdown" class="timer-segment timer-segment-contest" title="Total Contest Time (Click for per-question breakdown &amp; resets)">
+        <button type="button" id="btn-timer-breakdown" class="timer-segment timer-segment-contest" title="Total Contest Time &amp; Virtual Standings (Click to open)">
           <i data-lucide="clock" class="timer-icon"></i>
-          <span class="timer-tag">Contest</span>
+          <span id="contest-timer-tag" class="timer-tag">Contest</span>
           <span id="timer-display" class="timer-display">00:00:00</span>
         </button>
         <span class="timer-divider" aria-hidden="true"></span>
@@ -105,6 +105,9 @@
           <span id="question-timer-label" class="timer-tag timer-q-tag">Q·A</span>
           <span id="question-timer-display" class="timer-display timer-display-q">00:00</span>
         </div>
+        <button type="button" id="contest-score-pill" class="contest-score-pill" style="display: none;" title="Virtual Contest Standings &amp; Penalty (Click to view)">
+          0/0 · 0m
+        </button>
         <button type="button" id="btn-timer-toggle" class="btn-timer-act" title="Start / Pause Contest &amp; Question Timer">
           <i data-lucide="play" id="timer-toggle-icon"></i>
         </button>
@@ -955,44 +958,105 @@
     </div>
   </div>
 
-  <!-- Contest & Question Time Breakdown Modal -->
+  <!-- Virtual Contest Simulation & Time Breakdown Modal -->
   <div id="timer-breakdown-modal" class="modal-backdrop" style="display: none;">
-    <div class="modal-card modal-card-wide">
+    <div class="modal-card modal-card-wide modal-card-vc">
       <div class="modal-header">
         <div class="modal-title">
-          <i data-lucide="clock"></i>
-          <span id="timer-modal-title">Contest Time Breakdown</span>
+          <i data-lucide="trophy"></i>
+          <span id="timer-modal-title">Virtual Contest &amp; Time Breakdown</span>
         </div>
         <button id="btn-close-timer-modal" class="btn-icon" title="Close">
           <i data-lucide="x"></i>
         </button>
       </div>
       <div class="modal-body modal-body-tall">
-        <div class="timer-summary-grid">
+        <div id="vc-ended-banner" class="vc-ended-banner" style="display: none;">
+          <div class="vc-ended-copy">
+            <strong id="vc-ended-title">Virtual Contest Finished</strong>
+            <span id="vc-ended-subtitle">Review your standings or switch to Practice mode to unlock Solutions and upsolve.</span>
+          </div>
+          <div class="vc-ended-actions">
+            <button type="button" id="btn-vc-upsolve" class="btn btn-judge-all btn-xs">
+              <i data-lucide="book-open"></i>
+              <span>Upsolve (Unlock Solutions)</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="vc-setup-bar" class="vc-setup-bar">
+          <div class="vc-setup-group">
+            <span class="vc-setup-label">Duration:</span>
+            <div class="vc-preset-group" role="group" aria-label="Virtual Contest Duration">
+              <button type="button" class="vc-preset-btn" data-vc-minutes="30">30m</button>
+              <button type="button" class="vc-preset-btn" data-vc-minutes="60">1h</button>
+              <button type="button" class="vc-preset-btn" data-vc-minutes="90">1.5h</button>
+              <button type="button" class="vc-preset-btn active" data-vc-minutes="120">2h</button>
+              <button type="button" class="vc-preset-btn" data-vc-minutes="180">3h</button>
+            </div>
+            <div class="vc-custom-min-wrap">
+              <input type="number" id="vc-custom-minutes" class="vc-custom-min-input" min="1" max="600" value="120" title="Custom Duration (Minutes)">
+              <span class="vc-custom-unit">min</span>
+            </div>
+          </div>
+          <div class="vc-setup-group">
+            <span class="vc-setup-label">Penalty:</span>
+            <select id="vc-penalty-select" class="vc-penalty-select" title="Wrong Submission Penalty Rule">
+              <option value="icpc">ICPC (+20m / Wrong Submit)</option>
+              <option value="none">No Wrong-Try Penalty</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="timer-summary-grid vc-summary-grid">
           <div class="timer-stat-card">
-            <span class="timer-stat-label">Contest Total</span>
+            <span class="timer-stat-label">Solved</span>
+            <strong id="modal-solved-progress" class="timer-stat-val tabular-nums">0 / 0 Solved</strong>
+          </div>
+          <div class="timer-stat-card">
+            <span class="timer-stat-label">ICPC Penalty</span>
+            <strong id="modal-vc-penalty" class="timer-stat-val tabular-nums">0 min</strong>
+          </div>
+          <div class="timer-stat-card">
+            <span class="timer-stat-label" id="modal-contest-clock-label">Contest Elapsed</span>
             <strong id="modal-contest-total" class="timer-stat-val tabular-nums">00:00:00</strong>
           </div>
           <div class="timer-stat-card">
             <span class="timer-stat-label">Question Sum</span>
             <strong id="modal-questions-sum" class="timer-stat-val tabular-nums">00:00:00</strong>
           </div>
-          <div class="timer-stat-card">
-            <span class="timer-stat-label">Contest Progress</span>
-            <strong id="modal-solved-progress" class="timer-stat-val tabular-nums">0 / 0 Solved</strong>
+        </div>
+
+        <div class="vc-scoreboard-wrap">
+          <div class="vc-section-label">
+            <span>Standings Matrix</span>
+            <span id="vc-scoreboard-hint" class="vc-section-hint">Submit all tests to score · Click a cell to jump</span>
           </div>
+          <div id="vc-scoreboard-strip" class="vc-scoreboard-strip"></div>
         </div>
 
         <div id="timer-breakdown-list" class="timer-breakdown-list"></div>
       </div>
       <div class="modal-footer timer-modal-footer">
-        <button id="btn-timer-mode" class="pill-control" title="Switch Mode: Practice (Count Up) / 2h Contest">
-          <span id="timer-mode-badge">Mode: Practice</span>
-        </button>
-        <button id="btn-reset-contest-timer" class="btn btn-outline-subtle btn-danger-outline" title="Reset Contest Timer &amp; All Question Timers for This Contest">
-          <i data-lucide="rotate-ccw"></i>
-          <span>Reset Entire Contest</span>
-        </button>
+        <div class="vc-footer-left">
+          <button id="btn-timer-mode" class="pill-control" title="Switch Mode: Practice (Count Up) / Virtual Contest">
+            <span id="timer-mode-badge">Mode: Practice</span>
+          </button>
+          <button type="button" id="btn-vc-start-pause" class="btn btn-judge-all">
+            <i data-lucide="play"></i>
+            <span id="vc-start-pause-label">Start Round</span>
+          </button>
+        </div>
+        <div class="vc-footer-right">
+          <button type="button" id="btn-vc-finish" class="btn btn-outline-subtle" style="display: none;" title="End Virtual Contest Round &amp; View Final Standings">
+            <i data-lucide="flag"></i>
+            <span>Finish Contest</span>
+          </button>
+          <button id="btn-reset-contest-timer" class="btn btn-outline-subtle btn-danger-outline" title="Reset Contest Timer, Penalty &amp; All Question Timers">
+            <i data-lucide="rotate-ccw"></i>
+            <span>Reset Round</span>
+          </button>
+        </div>
       </div>
     </div>
   </div>
