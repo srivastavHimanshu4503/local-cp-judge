@@ -18,7 +18,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-:: Create virtual environment if it does not already exist
+:: Ensure virtual environment & dependencies exist cleanly
 if not exist ".venv\Scripts\python.exe" (
     echo [INFO] Virtual environment not detected. Creating .venv...
     python -m venv .venv
@@ -27,9 +27,17 @@ if not exist ".venv\Scripts\python.exe" (
         pause
         exit /b 1
     )
-    echo [INFO] Installing dependencies from requirements.txt...
+)
+
+.venv\Scripts\python.exe -c "import fastapi, uvicorn, psutil, yaml, multipart, pydantic" >nul 2>nul
+if errorlevel 1 (
+    echo [INFO] Installing dependencies from requirements.lock / requirements.txt...
     .venv\Scripts\python.exe -m pip install --upgrade pip
-    .venv\Scripts\python.exe -m pip install -r requirements.txt
+    if exist "requirements.lock" (
+        .venv\Scripts\python.exe -m pip install -r requirements.lock
+    ) else (
+        .venv\Scripts\python.exe -m pip install -r requirements.txt
+    )
     if errorlevel 1 (
         echo [ERROR] Failed to install dependencies.
         pause
@@ -47,12 +55,9 @@ if exist "..\bootstrap_contests.py" (
     )
 )
 
-:: Open the default browser once the local server is listening
-echo [INFO] Starting Local CP Judge on http://127.0.0.1:8080 ...
-start "" /min powershell -NoProfile -WindowStyle Hidden -Command "for($i=0;$i -lt 120;$i++){try{$r=Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:8080/api/system/status' -TimeoutSec 1;if($r.StatusCode -eq 200){Start-Process 'http://127.0.0.1:8080';break}}catch{Start-Sleep -Milliseconds 250}}"
-
-:: Start Uvicorn ASGI server
-.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8080
+:: Start standalone desktop wrapper (Edge/Chrome app window or default browser fallback)
+echo [INFO] Starting Local CP Judge...
+.venv\Scripts\python.exe launch_desktop.py %*
 if errorlevel 1 (
     echo.
     echo [INFO] Server stopped or exited with an error.

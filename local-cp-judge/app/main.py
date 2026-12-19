@@ -2,8 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import functools
+import hashlib
+import hmac
 import io
 import json
+import logging
+import math
+import mimetypes
 import os
 import random
 import re
@@ -19,13 +25,21 @@ import uuid
 import zipfile
 from pathlib import Path
 from typing import AsyncGenerator, Optional
+from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.auth import AUTH_COOKIE_NAME, LocalAuthManager
+from app.auth import (
+    AUTH_COOKIE_NAME,
+    CSRF_COOKIE_NAME,
+    GUEST_PROOF_COOKIE_NAME,
+    TOKEN_TTL_SEC,
+    LocalAuthManager,
+    RateLimitExceededError,
+)
 from app.models import (
     AppConfig,
     AuthLoginRequest,
@@ -33,6 +47,8 @@ from app.models import (
     AuthStatusResponse,
     AuthUserInfo,
     CfVerdictSyncResponse,
+    CheckerConfigResponse,
+    CheckerUpdateRequest,
     ChecklistPayload,
     CodeResponse,
     CodeUpdateRequest,
@@ -66,6 +82,7 @@ from app.models import (
 )
 from app.parser import (
     MOCK_QUIZ_CONTEST_ID,
+    SAFE_IDENTIFIER_RE,
     extract_and_parse_contest,
     generate_mock_quiz,
     get_problem_test_cases,
@@ -83,20 +100,41 @@ from app.runner import (
     run_custom_input,
     run_single_test,
 )
+from app.sanitizer import (
+    LOCAL_FONTS_CSS_SRI,
+    LOCAL_FONTS_CSS_URL,
+    build_katex_head_tags,
+    sanitize_statement_html,
+)
+
+# Register font/asset MIME types explicitly so Windows hosts with minimal registry mappings
+# never serve .woff2 or .ttf under generic types blocked by X-Content-Type-Options: nosniff.
+mimetypes.add_type("font/woff2", ".woff2")
+mimetypes.add_type("font/ttf", ".ttf")
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
+from app.security_log import audit_security_event, configure_security_audit_logger
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 WORKSPACES_ROOT = BASE_DIR / "workspaces"
 USER_WORKSPACES_ROOT = BASE_DIR / "user_workspaces"
+AUTH_DATA_DIR = BASE_DIR / ".local_auth"
 TEMPLATES_DIR = BASE_DIR / "templates"
 STATIC_DIR = BASE_DIR / "static"
 
 WORKSPACES_ROOT.mkdir(parents=True, exist_ok=True)
 USER_WORKSPACES_ROOT.mkdir(parents=True, exist_ok=True)
+AUTH_DATA_DIR.mkdir(parents=True, exist_ok=True)
+configure_security_audit_logger(AUTH_DATA_DIR)
 TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
 practice_registry = PracticeRegistry(BASE_DIR)
-auth_manager = LocalAuthManager(USER_WORKSPACES_ROOT)
+auth_manager = LocalAuthManager(
+    USER_WORKSPACES_ROOT,
+    auth_data_dir=AUTH_DATA_DIR,
+    legacy_global_checklist_path=WORKSPACES_ROOT / ".checklist.json",
+)
 
 SESSION_COOKIE_NAME = "cp_session_id"
 SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_\-]{8,64}$")
@@ -138,26 +176,46 @@ def _resolve_supported_lang(lang: str) -> str:
         detail=f"Unsupported language '{lang}'. Supported: Python, Java, C++.",
     )
 
+LOCAL_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", re.IGNORECASE)
+ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]", "::1", "testserver"})
+BOOKMARKLET_ALLOWED_ORIGINS = frozenset({
+    "https://codeforces.com",
+    "https://www.codeforces.com",
+    "https://mirror.codeforces.com",
+    "https://cses.fi",
+})
+IMPORT_BOOKMARKLET_PATH = "/api/practice/import-from-url"
+
+_ENABLE_API_DOCS = os.environ.get("LOCALCP_ENABLE_DOCS") == "1"
+_logger = logging.getLogger("local_cp_judge.app")
+
 app = FastAPI(
     title="Local CP Judge",
     description="Standalone Local CP Web Judge & Workspace Manager for DOMjudge/ICPC archives",
     version="1.0.0",
+    docs_url="/docs" if _ENABLE_API_DOCS else None,
+    redoc_url="/redoc" if _ENABLE_API_DOCS else None,
+    openapi_url="/openapi.json" if _ENABLE_API_DOCS else None,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[],
+    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Session-Id", "X-CSRF-Token", "X-Requested-With"],
 )
 
 
-def _sanitize_session_id(raw: Optional[str]) -> Optional[str]:
-    if not raw or not isinstance(raw, str):
-        return None
-    cleaned = raw.strip()
-    return cleaned if SESSION_ID_RE.match(cleaned) else None
+def _sanitize_guest_session_id(raw: Optional[str]) -> Optional[str]:
+    return LocalAuthManager.sanitize_guest_scope_id(raw)
+
+
+def _sanitize_session_id(raw: Optional[str], *, allow_registered_user: bool = False) -> Optional[str]:
+    if allow_registered_user:
+        return LocalAuthManager.sanitize_user_id(raw) or LocalAuthManager.sanitize_guest_scope_id(raw)
+    return LocalAuthManager.sanitize_guest_scope_id(raw)
 
 
 def get_session_id(
@@ -166,25 +224,51 @@ def get_session_id(
 ) -> Optional[str]:
     """
     Resolves effective workspace scope:
-    authenticated account user_id takes priority over guest session parameters.
+    authenticated account user_id (verified via signed HttpOnly session cookie) takes priority;
+    unauthenticated callers are strictly restricted to guest scopes (usr_* and reserved IDs rejected).
     """
     auth_token = request.cookies.get(AUTH_COOKIE_NAME)
     user = auth_manager.verify_token(auth_token)
     if user:
         return str(user["user_id"])
-    return (
-        _sanitize_session_id(session_id)
-        or _sanitize_session_id(request.headers.get("X-Session-Id"))
-        or _sanitize_session_id(request.cookies.get(SESSION_COOKIE_NAME))
+
+    proof_sid = auth_manager.verify_guest_token(request.cookies.get(GUEST_PROOF_COOKIE_NAME))
+    candidate = (
+        _sanitize_guest_session_id(session_id)
+        or _sanitize_guest_session_id(request.headers.get("X-Session-Id"))
+        or _sanitize_guest_session_id(request.cookies.get(SESSION_COOKIE_NAME))
     )
+    return candidate or proof_sid
+
+
+def _extract_host_without_port(host_header: str) -> str:
+    h = (host_header or "").strip().lower()
+    if not h:
+        return ""
+    if h.startswith("["):
+        end_idx = h.find("]")
+        return h[: end_idx + 1] if end_idx != -1 else h
+    return h.split(":", 1)[0]
 
 
 def _is_local_request(request: Request) -> bool:
-    """Checks whether the HTTP request originated directly from localhost (not via tunnel/proxy)."""
-    if "cf-connecting-ip" in request.headers or "x-forwarded-for" in request.headers:
+    """Checks whether the HTTP request originated directly from localhost without proxies or cross-site forgery."""
+    proxy_headers = ("cf-connecting-ip", "x-forwarded-for", "forwarded", "via", "true-client-ip", "x-real-ip")
+    if any(h in request.headers for h in proxy_headers):
         return False
     host = request.client.host if request.client else ""
-    return host in ("127.0.0.1", "::1", "localhost")
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        return False
+    hostname = _extract_host_without_port(request.headers.get("host", ""))
+    if hostname and hostname not in ALLOWED_LOCAL_HOSTS:
+        return False
+    origin = (request.headers.get("origin") or "").strip()
+    if origin and not LOCAL_ORIGIN_RE.match(origin):
+        return False
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        return False
+    return True
 
 
 _WORKSPACE_SEED_LOCK = threading.Lock()
@@ -248,6 +332,77 @@ def _seed_user_workspace(
                 _seed_single_workspace_file(shared_problem_dir, dst, lang_key, prob=prob, prefer_original=True)
 
 
+MAX_UPLOAD_ZIP_BYTES = 100 * 1024 * 1024  # 100 MB compressed contest archive cap
+MAX_CODE_BYTES = 1 * 1024 * 1024              # 1 MB per source code file
+MAX_CUSTOM_INPUT_BYTES = 10 * 1024 * 1024     # 10 MB per custom stdin or saved custom test
+MAX_IMPORT_STATEMENT_BYTES = 2 * 1024 * 1024  # 2 MB for imported practice statements/samples
+MAX_CUSTOM_TESTS_PER_PROBLEM = 100
+MAX_IMPORT_SAMPLES_COUNT = 25
+
+
+def _utf8_byte_len(text: Optional[str]) -> int:
+    """Returns UTF-8 encoded byte length of optional string content."""
+    if not text:
+        return 0
+    return len(text.encode("utf-8", errors="replace"))
+
+
+def _enforce_text_byte_limit(text: Optional[str], max_bytes: int, label: str) -> int:
+    """Enforces an explicit UTF-8 byte ceiling and raises HTTP 413 when exceeded."""
+    size = _utf8_byte_len(text)
+    if size > max_bytes:
+        limit_mb = max_bytes / (1024 * 1024)
+        limit_str = f"{int(limit_mb)} MB" if limit_mb.is_integer() else f"{max_bytes} bytes"
+        audit_security_event(
+            "payload_limit_exceeded",
+            severity="warning",
+            detail=f"{label} exceeded {limit_str} limit.",
+            extra={"bytes": size, "limit_bytes": max_bytes},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"{label} exceeds the {limit_str} size limit.",
+        )
+    return size
+_WINDOWS_RESERVED_STEMS = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
+def _validate_safe_component(value: str, label: str) -> str:
+    cleaned = (value or "").strip()
+    if not cleaned or not SAFE_IDENTIFIER_RE.match(cleaned) or ".." in cleaned or cleaned in {".", ".."}:
+        audit_security_event(
+            "path_validation_rejected",
+            severity="warning",
+            detail=f"Rejected unsafe {label} identifier.",
+            extra={"component": label},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid {label} identifier.",
+        )
+    return cleaned
+
+
+def _resolve_contained(base_dir: Path, *parts: str) -> Path:
+    root = base_dir.resolve()
+    target = (root.joinpath(*parts)).resolve()
+    if not target.is_relative_to(root):
+        audit_security_event(
+            "path_traversal_blocked",
+            severity="warning",
+            detail="Blocked path escaping container directory.",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Illegal path traversal detected.",
+        )
+    return target
+
+
 def get_problem_dirs(
     contest_id: str,
     problem_id: str,
@@ -258,24 +413,27 @@ def get_problem_dirs(
     Resolves (shared_problem_dir, workspace_dir, build_dir, custom_tests_dir).
     Shared contest data/statements/submissions remain read-only in WORKSPACES_ROOT or practice_cache.
     User code, builds, and custom tests live in isolated user_workspaces/<session_id>/ folders.
-    Original linked folders (e.g. E:\\CP Practice) are NEVER written to.
+    Original linked practice directories are NEVER written to.
     """
-    if prob is None and is_practice_contest_id(contest_id):
-        _, prob = get_contest_and_problem(contest_id, problem_id)
+    clean_cid = _validate_safe_component(contest_id, "contest_id")
+    clean_pid = _validate_safe_component(problem_id, "problem_id")
+
+    if prob is None and is_practice_contest_id(clean_cid):
+        _, prob = get_contest_and_problem(clean_cid, clean_pid)
 
     if prob and prob.is_practice:
-        shared_dir = practice_registry.get_cache_problem_dir(contest_id, problem_id)
+        shared_dir = practice_registry.get_cache_problem_dir(clean_cid, clean_pid).resolve()
         shared_dir.mkdir(parents=True, exist_ok=True)
-        sid = _sanitize_session_id(session_id) or "default"
-        user_prob_dir = USER_WORKSPACES_ROOT / sid / contest_id / problem_id
+        sid = _sanitize_session_id(session_id, allow_registered_user=True) or "default"
+        user_prob_dir = _resolve_contained(USER_WORKSPACES_ROOT, sid, clean_cid, clean_pid)
         workspace_dir = user_prob_dir / "workspace"
         custom_dir = user_prob_dir / "custom_tests"
         _seed_user_workspace(shared_dir, workspace_dir, prob=prob)
     else:
-        shared_dir = WORKSPACES_ROOT / contest_id / problem_id
-        sid = _sanitize_session_id(session_id)
+        shared_dir = _resolve_contained(WORKSPACES_ROOT, clean_cid, clean_pid)
+        sid = _sanitize_session_id(session_id, allow_registered_user=True)
         if sid:
-            user_prob_dir = USER_WORKSPACES_ROOT / sid / contest_id / problem_id
+            user_prob_dir = _resolve_contained(USER_WORKSPACES_ROOT, sid, clean_cid, clean_pid)
             workspace_dir = user_prob_dir / "workspace"
             custom_dir = user_prob_dir / "custom_tests"
             _seed_user_workspace(shared_dir, workspace_dir, prob=prob)
@@ -291,9 +449,11 @@ def get_problem_dirs(
 
 
 def _get_shared_problem_dir(contest_id: str, prob: ProblemMeta) -> Path:
+    clean_cid = _validate_safe_component(contest_id, "contest_id")
+    clean_pid = _validate_safe_component(prob.problem_id, "problem_id")
     if prob.is_practice:
-        return practice_registry.get_cache_problem_dir(contest_id, prob.problem_id)
-    return WORKSPACES_ROOT / contest_id / prob.problem_id
+        return practice_registry.get_cache_problem_dir(clean_cid, clean_pid)
+    return _resolve_contained(WORKSPACES_ROOT, clean_cid, clean_pid)
 
 
 def _get_sample_overrides_dir(
@@ -305,52 +465,397 @@ def _get_sample_overrides_dir(
     Returns per-session directory for edited sample testcases without ever touching
     canonical problem data/sample or data/secret files.
     """
-    sid = _sanitize_session_id(session_id)
-    if is_practice_contest_id(contest_id):
-        sample_dir = USER_WORKSPACES_ROOT / (sid or "default") / contest_id / problem_id / "sample_overrides"
+    clean_cid = _validate_safe_component(contest_id, "contest_id")
+    clean_pid = _validate_safe_component(problem_id, "problem_id")
+    sid = _sanitize_session_id(session_id, allow_registered_user=True)
+    if is_practice_contest_id(clean_cid):
+        sample_dir = _resolve_contained(USER_WORKSPACES_ROOT, sid or "default", clean_cid, clean_pid, "sample_overrides")
     elif sid:
-        sample_dir = USER_WORKSPACES_ROOT / sid / contest_id / problem_id / "sample_overrides"
+        sample_dir = _resolve_contained(USER_WORKSPACES_ROOT, sid, clean_cid, clean_pid, "sample_overrides")
     else:
-        sample_dir = WORKSPACES_ROOT / contest_id / problem_id / "workspace" / "sample_overrides"
+        sample_dir = _resolve_contained(WORKSPACES_ROOT, clean_cid, clean_pid, "workspace", "sample_overrides")
     sample_dir.mkdir(parents=True, exist_ok=True)
     return sample_dir
 
 
-@app.middleware("http")
-async def session_cookie_middleware(request: Request, call_next):
+_CHECKER_LANG_FILENAMES = {
+    "python": "checker.py",
+    "java": "Checker.java",
+    "cpp": "checker.cpp",
+}
+_CHECKER_CONVENTIONS = frozenset({"standard", "domjudge"})
+_ALLOWED_COMPARE_MODES = frozenset({"auto", "exact", "tokens", "float", "float_1e6", "float_1e9", "custom"})
+_MAX_BUNDLED_VALIDATOR_READ_BYTES = 256 * 1024
+
+
+def _get_checker_dir(
+    contest_id: str,
+    problem_id: str,
+    session_id: Optional[str] = None,
+    prob: Optional[ProblemMeta] = None,
+) -> Path:
+    """
+    Returns per-session directory for isolated user-saved custom checker scripts.
+    Archive output_validators/ are NEVER executed directly from shared contest directories.
+    """
+    clean_cid = _validate_safe_component(contest_id, "contest_id")
+    clean_pid = _validate_safe_component(problem_id, "problem_id")
+    sid = _sanitize_session_id(session_id, allow_registered_user=True)
+    is_prac = (prob.is_practice if prob else False) or is_practice_contest_id(clean_cid)
+    if is_prac:
+        checker_dir = _resolve_contained(USER_WORKSPACES_ROOT, sid or "default", clean_cid, clean_pid, "checker")
+    elif sid:
+        checker_dir = _resolve_contained(USER_WORKSPACES_ROOT, sid, clean_cid, clean_pid, "checker")
+    else:
+        checker_dir = _resolve_contained(WORKSPACES_ROOT, clean_cid, clean_pid, "workspace", "checker")
+    checker_dir.mkdir(parents=True, exist_ok=True)
+    return checker_dir
+
+
+def _load_checker_meta(checker_dir: Path) -> dict[str, Any]:
+    meta_path = checker_dir / "checker_meta.json"
+    default_meta = {"enabled": False, "lang": "python", "convention": "standard"}
+    if not meta_path.exists() or not meta_path.is_file():
+        return default_meta
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(raw, dict):
+            return default_meta
+        lang = str(raw.get("lang", "python")).lower().strip()
+        if lang not in _CHECKER_LANG_FILENAMES:
+            lang = "python"
+        conv = str(raw.get("convention", "standard")).lower().strip()
+        if conv not in _CHECKER_CONVENTIONS:
+            conv = "standard"
+        return {
+            "enabled": bool(raw.get("enabled", False)),
+            "lang": lang,
+            "convention": conv,
+        }
+    except Exception:
+        return default_meta
+
+
+def _save_checker_meta(checker_dir: Path, *, enabled: bool, lang: str, convention: str) -> None:
+    meta_path = checker_dir / "checker_meta.json"
+    tmp_path = checker_dir / f".checker_meta.{uuid.uuid4().hex[:8]}.tmp"
+    payload = {
+        "enabled": bool(enabled),
+        "lang": lang,
+        "convention": convention,
+    }
+    try:
+        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp_path, meta_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _read_bundled_validators(problem_dir: Path, prob: ProblemMeta) -> list[dict[str, str]]:
+    """Reads problem output_validators/ files safely as read-only inspection previews."""
+    if not prob.bundled_validator_files:
+        return []
+    validators_root = (problem_dir / "output_validators").resolve()
+    if not validators_root.exists() or not validators_root.is_dir() or validators_root.is_symlink():
+        return []
+
+    bundled: list[dict[str, str]] = []
+    for rel_path in prob.bundled_validator_files[:16]:
+        if not rel_path or ".." in rel_path or rel_path.startswith("/") or rel_path.startswith("\\"):
+            continue
+        candidate = (validators_root / rel_path).resolve()
+        if not candidate.is_relative_to(validators_root):
+            continue
+        if not candidate.exists() or not candidate.is_file() or candidate.is_symlink():
+            continue
+        try:
+            size_bytes = candidate.stat().st_size
+            if size_bytes > _MAX_BUNDLED_VALIDATOR_READ_BYTES:
+                content = f"# File '{rel_path}' exceeds 256 KB preview limit ({size_bytes} bytes)."
+            else:
+                raw_bytes = candidate.read_bytes()
+                if b"\x00" in raw_bytes:
+                    content = f"# Binary validator file '{rel_path}' ({size_bytes} bytes)."
+                else:
+                    content = raw_bytes.decode("utf-8", errors="replace")
+        except OSError:
+            continue
+
+        ext = candidate.suffix.lower()
+        lang = EXTENSION_TO_LANG.get(ext, "text")
+        bundled.append({
+            "filename": rel_path,
+            "lang": lang,
+            "code": content,
+        })
+    return bundled
+
+
+def _resolve_compare_settings(
+    prob: ProblemMeta,
+    compare_mode: Optional[str],
+    float_tolerance: Optional[float],
+    checker_dir: Path,
+) -> tuple[str, Optional[float], Optional[float], bool, dict[str, Any]]:
+    """
+    Resolves effective comparison strategy:
+    ('exact' | 'tokens' | 'float' | 'custom', abs_tol, rel_tol, case_sensitive, checker_meta).
+    Bundled archive validators are NEVER auto-executed without explicit user opt-in/save.
+    """
+    checker_meta = _load_checker_meta(checker_dir)
+    mode = (compare_mode or "auto").strip().lower()
+    if mode not in _ALLOWED_COMPARE_MODES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported compare_mode '{compare_mode}'.",
+        )
+
+    explicit_tol: Optional[float] = None
+    if float_tolerance is not None:
+        if not math.isfinite(float_tolerance) or float_tolerance < 0.0 or float_tolerance > 1.0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="float_tolerance must be finite and between 0.0 and 1.0.",
+            )
+        explicit_tol = float(float_tolerance)
+
+    if mode == "custom":
+        return "custom", None, None, prob.case_sensitive, checker_meta
+    if mode == "exact":
+        return "exact", None, None, True, checker_meta
+    if mode == "tokens":
+        return "tokens", None, None, prob.case_sensitive, checker_meta
+    if mode == "float_1e6":
+        return "float", 1e-6, 1e-6, prob.case_sensitive, checker_meta
+    if mode == "float_1e9":
+        return "float", 1e-9, 1e-9, prob.case_sensitive, checker_meta
+    if mode == "float":
+        abs_t = explicit_tol if explicit_tol is not None else (prob.float_abs_tol if prob.float_abs_tol is not None else 1e-6)
+        rel_t = explicit_tol if explicit_tol is not None else (prob.float_rel_tol if prob.float_rel_tol is not None else 1e-6)
+        return "float", abs_t, rel_t, prob.case_sensitive, checker_meta
+
+    # mode == "auto"
+    if checker_meta.get("enabled"):
+        chk_lang = checker_meta.get("lang", "python")
+        chk_file = checker_dir / _CHECKER_LANG_FILENAMES.get(chk_lang, "checker.py")
+        if chk_file.exists() and chk_file.is_file():
+            return "custom", None, None, prob.case_sensitive, checker_meta
+
+    if prob.validation_mode == "float":
+        abs_t = explicit_tol if explicit_tol is not None else prob.float_abs_tol
+        rel_t = explicit_tol if explicit_tol is not None else prob.float_rel_tol
+        return "float", abs_t, rel_t, prob.case_sensitive, checker_meta
+
+    if not prob.case_sensitive:
+        return "tokens", None, None, False, checker_meta
+
+    return "exact", None, None, True, checker_meta
+
+
+def _set_guest_session_cookies(response: Response, guest_sid: str) -> None:
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=guest_sid,
+        max_age=365 * 24 * 3600,
+        samesite="lax",
+        httponly=False,
+        path="/",
+    )
+    response.set_cookie(
+        key=GUEST_PROOF_COOKIE_NAME,
+        value=auth_manager.create_guest_token(guest_sid),
+        max_age=365 * 24 * 3600,
+        samesite="lax",
+        httponly=True,
+        path="/",
+    )
+
+
+def _ensure_csrf_cookie(request: Request, response: Response) -> str:
+    """Sets an HMAC-signed CSRF cookie for browser double-submit verification if absent/invalid."""
+    existing = request.cookies.get(CSRF_COOKIE_NAME)
+    if existing and auth_manager.verify_csrf_token(existing):
+        return existing
+    token = auth_manager.create_csrf_token()
+    response.set_cookie(
+        key=CSRF_COOKIE_NAME,
+        value=token,
+        max_age=TOKEN_TTL_SEC,
+        samesite="lax",
+        httponly=False,
+        path="/",
+    )
+    return token
+
+
+def _is_browser_request(request: Request) -> bool:
+    if any(k in request.cookies for k in (AUTH_COOKIE_NAME, GUEST_PROOF_COOKIE_NAME, SESSION_COOKIE_NAME, CSRF_COOKIE_NAME)):
+        return True
+    if any(h in request.headers for h in ("origin", "referer", "sec-fetch-site", "sec-fetch-mode")):
+        return True
+    return False
+
+
+def _apply_security_headers(response: Response) -> Response:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    return response
+
+
+def _deny_with_audit(
+    request: Request,
+    event: str,
+    detail: str,
+    *,
+    status_code: int = status.HTTP_403_FORBIDDEN,
+    plain_text: bool = False,
+) -> Response:
+    audit_security_event(event, severity="warning", detail=detail, request=request)
+    if plain_text:
+        return PlainTextResponse(detail, status_code=status_code)
+    return JSONResponse({"detail": detail}, status_code=status_code)
+
+
+def _require_local_request(
+    request: Request,
+    detail: str,
+    *,
+    event: str = "local_only_endpoint_rejected",
+) -> None:
+    if not _is_local_request(request):
+        audit_security_event(event, severity="warning", detail=detail, request=request)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
+
+async def _dispatch_security_and_session(request: Request, call_next) -> Response:
+    # 1. Host header validation (defends against DNS rebinding attacks on localhost)
+    hostname = _extract_host_without_port(request.headers.get("host", ""))
+    if hostname and hostname not in ALLOWED_LOCAL_HOSTS:
+        return _deny_with_audit(request, "host_rejected", "Forbidden Host header.")
+
+    origin = (request.headers.get("origin") or "").strip()
+    path = request.url.path
+    method = request.method.upper()
+
+    # 2. Tightly scoped bookmarklet CORS/PNA allowance for /api/practice/import-from-url ONLY
+    if path == IMPORT_BOOKMARKLET_PATH and method == "OPTIONS":
+        if origin in BOOKMARKLET_ALLOWED_ORIGINS:
+            hdrs = {
+                "Access-Control-Allow-Origin": origin,
+                "Vary": "Origin, Access-Control-Request-Private-Network",
+                "Access-Control-Allow-Methods": "POST, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type, X-Import-Token",
+                "Access-Control-Max-Age": "600",
+            }
+            if (request.headers.get("access-control-request-private-network") or "").strip().lower() == "true":
+                hdrs["Access-Control-Allow-Private-Network"] = "true"
+            return Response(status_code=status.HTTP_200_OK, headers=hdrs)
+        if origin and not LOCAL_ORIGIN_RE.match(origin):
+            return _deny_with_audit(
+                request, "cors_origin_rejected", "Disallowed CORS origin.", plain_text=True
+            )
+
+    is_bookmarklet_post = path == IMPORT_BOOKMARKLET_PATH and method == "POST" and origin in BOOKMARKLET_ALLOWED_ORIGINS
+    if is_bookmarklet_post:
+        if not auth_manager.verify_import_token(request.headers.get("X-Import-Token")):
+            return _deny_with_audit(
+                request, "bookmarklet_token_rejected", "Missing or invalid X-Import-Token."
+            )
+        response = await call_next(request)
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Vary"] = "Origin"
+        return response
+
+    # 3. Cross-site & CSRF enforcement for all unsafe HTTP methods
+    if method in {"POST", "PUT", "DELETE", "PATCH"}:
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            return _deny_with_audit(request, "cross_site_rejected", "Blocked cross-site request.")
+
+        if origin and not LOCAL_ORIGIN_RE.match(origin):
+            return _deny_with_audit(request, "origin_rejected", "Blocked non-local request Origin.")
+
+        referer = (request.headers.get("referer") or "").strip()
+        if not origin and referer:
+            ref_host = (urlparse(referer).hostname or "").lower()
+            if ref_host not in {"127.0.0.1", "localhost", "::1"}:
+                return _deny_with_audit(request, "referer_rejected", "Blocked non-local request Referer.")
+
+        if _is_browser_request(request):
+            csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME) or ""
+            csrf_header = request.headers.get("X-CSRF-Token") or ""
+            if (
+                not csrf_cookie
+                or not csrf_header
+                or not hmac.compare_digest(csrf_cookie, csrf_header)
+                or not auth_manager.verify_csrf_token(csrf_cookie)
+            ):
+                return _deny_with_audit(request, "csrf_rejected", "Invalid or missing CSRF token.")
+
     sid = (
-        _sanitize_session_id(request.query_params.get("session_id"))
-        or _sanitize_session_id(request.headers.get("X-Session-Id"))
-        or _sanitize_session_id(request.cookies.get(SESSION_COOKIE_NAME))
+        _sanitize_guest_session_id(request.query_params.get("session_id"))
+        or _sanitize_guest_session_id(request.headers.get("X-Session-Id"))
+        or _sanitize_guest_session_id(request.cookies.get(SESSION_COOKIE_NAME))
     )
     response = await call_next(request)
-    if request.headers.get("access-control-request-private-network") == "true":
-        response.headers["Access-Control-Allow-Private-Network"] = "true"
+    if path.startswith("/static/vendor/") and method in {"GET", "HEAD"}:
+        response.headers.setdefault("Access-Control-Allow-Origin", "*")
     if sid and request.cookies.get(SESSION_COOKIE_NAME) != sid:
-        response.set_cookie(key=SESSION_COOKIE_NAME, value=sid, samesite="lax", httponly=False)
+        response.set_cookie(key=SESSION_COOKIE_NAME, value=sid, samesite="lax", httponly=False, path="/")
     return response
+
+
+@app.middleware("http")
+async def security_and_session_middleware(request: Request, call_next):
+    response = await _dispatch_security_and_session(request, call_next)
+    return _apply_security_headers(response)
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> Response:
+    _logger.exception("Unhandled internal error on %s %s", request.method, request.url.path)
+    audit_security_event(
+        "unhandled_server_error",
+        severity="error",
+        request=request,
+        detail=f"Unhandled {type(exc).__name__}",
+    )
+    return _apply_security_headers(
+        JSONResponse(
+            {"detail": "Internal server error."},
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
+    )
 
 
 def get_contest_and_problem(contest_id: str, problem_id: str) -> tuple[ContestMeta, ProblemMeta]:
     """Resolves contest or practice sheet metadata, or raises 404 HTTPException."""
-    if is_practice_contest_id(contest_id):
-        contest = practice_registry.get_sheet(contest_id)
+    clean_cid = _validate_safe_component(contest_id, "contest_id")
+    clean_pid = _validate_safe_component(problem_id, "problem_id")
+    if is_practice_contest_id(clean_cid):
+        contest = practice_registry.get_sheet(clean_cid)
         if not contest:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Practice sheet '{contest_id}' not found."
+                detail=f"Practice sheet '{clean_cid}' not found."
             )
     else:
         try:
-            contest = load_contest(contest_id, WORKSPACES_ROOT)
+            contest = load_contest(clean_cid, WORKSPACES_ROOT)
         except FileNotFoundError:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Contest '{contest_id}' not found in workspaces."
+                detail=f"Contest '{clean_cid}' not found in workspaces."
             )
 
     for p in contest.problems:
-        if p.problem_id == problem_id:
+        if p.problem_id == clean_pid:
             return contest, p
 
     raise HTTPException(
@@ -364,11 +869,17 @@ def get_contest_and_problem(contest_id: str, problem_id: str) -> tuple[ContestMe
 # =====================================================================
 
 @app.get("/api/session")
-def get_or_create_session(response: Response, session_id: Optional[str] = Depends(get_session_id)):
-    """Returns active user session ID or provisions a fresh isolated session."""
-    sid = _sanitize_session_id(session_id) or f"u_{secrets.token_hex(12)}"
-    response.set_cookie(key=SESSION_COOKIE_NAME, value=sid, samesite="lax", httponly=False)
-    return {"session_id": sid}
+def get_or_create_session(request: Request, response: Response):
+    """Returns verified active session ID or provisions a fresh server-signed guest session."""
+    _ensure_csrf_cookie(request, response)
+    user = auth_manager.verify_token(request.cookies.get(AUTH_COOKIE_NAME))
+    if user:
+        return {"session_id": str(user["user_id"]), "authenticated": True}
+    proof_sid = auth_manager.verify_guest_token(request.cookies.get(GUEST_PROOF_COOKIE_NAME))
+    sid = proof_sid or f"u_{secrets.token_hex(12)}"
+    if not proof_sid or request.cookies.get(SESSION_COOKIE_NAME) != sid:
+        _set_guest_session_cookies(response, sid)
+    return {"session_id": sid, "authenticated": False}
 
 
 def _build_auth_status(
@@ -406,48 +917,135 @@ def _build_auth_status(
 
 
 @app.get("/api/auth/me", response_model=AuthStatusResponse)
-def auth_me(request: Request, session_id: Optional[str] = Depends(get_session_id)) -> AuthStatusResponse:
-    """Returns active authenticated user profile & persisted state, or guest state."""
+def auth_me(request: Request, response: Response) -> AuthStatusResponse:
+    """Returns active authenticated user profile & persisted state, or verified guest session state."""
+    _ensure_csrf_cookie(request, response)
     user = auth_manager.verify_token(request.cookies.get(AUTH_COOKIE_NAME))
-    return _build_auth_status(user, session_id)
+    if user:
+        return _build_auth_status(user, str(user["user_id"]))
+    proof_sid = auth_manager.verify_guest_token(request.cookies.get(GUEST_PROOF_COOKIE_NAME))
+    if not proof_sid:
+        proof_sid = f"u_{secrets.token_hex(12)}"
+        _set_guest_session_cookies(response, proof_sid)
+    return _build_auth_status(None, proof_sid)
 
 
 @app.post("/api/auth/signup", response_model=AuthStatusResponse)
 def auth_signup(payload: AuthSignupRequest, response: Response, request: Request) -> AuthStatusResponse:
-    """Creates a local user account, migrates optional guest progress, and issues signed cookie."""
+    """Creates a local user account, migrates verified guest progress, and issues signed session cookie."""
+    raw_migrate = (payload.migrate_guest_session_id or "").strip()
+    if raw_migrate and not _sanitize_guest_session_id(raw_migrate):
+        audit_security_event(
+            "auth_signup_rejected",
+            severity="warning",
+            request=request,
+            actor=payload.username,
+            detail="Invalid or forbidden guest session ID for migration.",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or forbidden guest session ID for migration.",
+        )
+
+    validated_initial_state: Optional[dict] = None
+    if isinstance(payload.initial_state, dict) and payload.initial_state:
+        try:
+            validated_initial_state = UserStatePayload.model_validate(payload.initial_state).model_dump(exclude_none=True)
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid initial state payload: {exc}")
+
     try:
         user = auth_manager.signup_user(payload.username, payload.password, payload.display_name)
     except ValueError as exc:
+        audit_security_event(
+            "auth_signup_failed",
+            severity="warning",
+            request=request,
+            actor=payload.username,
+            detail=str(exc),
+        )
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     except FileExistsError as exc:
+        audit_security_event(
+            "auth_signup_failed",
+            severity="warning",
+            request=request,
+            actor=payload.username,
+            detail=str(exc),
+        )
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
 
     guest_sid = (
-        _sanitize_session_id(payload.migrate_guest_session_id)
-        or _sanitize_session_id(request.headers.get("X-Session-Id"))
-        or _sanitize_session_id(request.cookies.get(SESSION_COOKIE_NAME))
+        _sanitize_guest_session_id(raw_migrate)
+        or _sanitize_guest_session_id(request.cookies.get(SESSION_COOKIE_NAME))
     )
-    migrated = auth_manager.migrate_guest_workspace(guest_sid, user["user_id"])
-    if isinstance(payload.initial_state, dict) and payload.initial_state:
-        auth_manager.save_user_state(user["user_id"], payload.initial_state)
+    proof_cookie = request.cookies.get(GUEST_PROOF_COOKIE_NAME)
+    verified_guest_sid = (
+        guest_sid
+        if guest_sid and auth_manager.verify_guest_token(proof_cookie, expected_guest_sid=guest_sid)
+        else None
+    )
+    migrated = auth_manager.migrate_guest_workspace(verified_guest_sid, user["user_id"]) if verified_guest_sid else False
+    if validated_initial_state:
+        try:
+            auth_manager.save_user_state(user["user_id"], validated_initial_state)
+        except ValueError as exc:
+            audit_security_event(
+                "auth_signup_failed",
+                severity="warning",
+                request=request,
+                actor=user["user_id"],
+                detail=str(exc),
+            )
+            raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(exc))
 
     token = auth_manager.create_token(user["user_id"], user["username"])
     response.set_cookie(
         key=AUTH_COOKIE_NAME,
         value=token,
-        max_age=30 * 24 * 3600,
+        max_age=TOKEN_TTL_SEC,
         samesite="lax",
         httponly=True,
         path="/",
+    )
+    audit_security_event(
+        "auth_signup_success",
+        severity="info",
+        request=request,
+        actor=user["user_id"],
+        detail="User account created.",
+        extra={"username": user["username"], "migrated_guest": migrated},
     )
     return _build_auth_status(user, user["user_id"], migrated=migrated)
 
 
 @app.post("/api/auth/login", response_model=AuthStatusResponse)
-def auth_login(payload: AuthLoginRequest, response: Response) -> AuthStatusResponse:
-    """Authenticates a local user account and issues a signed session cookie."""
-    user = auth_manager.authenticate_user(payload.username, payload.password)
+def auth_login(payload: AuthLoginRequest, response: Response, request: Request) -> AuthStatusResponse:
+    """Authenticates a local user account with rate limiting and issues a signed session cookie."""
+    client_key = request.client.host if request.client else "local"
+    try:
+        user = auth_manager.authenticate_user(payload.username, payload.password, client_key=client_key)
+    except RateLimitExceededError as exc:
+        audit_security_event(
+            "auth_login_rate_limited",
+            severity="warning",
+            request=request,
+            actor=payload.username,
+            detail=f"Login rate limit exceeded (retry_after={exc.retry_after_sec}s).",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+            headers={"Retry-After": str(exc.retry_after_sec)},
+        )
     if not user:
+        audit_security_event(
+            "auth_login_failed",
+            severity="warning",
+            request=request,
+            actor=payload.username,
+            detail="Invalid username or password.",
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password.",
@@ -456,25 +1054,44 @@ def auth_login(payload: AuthLoginRequest, response: Response) -> AuthStatusRespo
     response.set_cookie(
         key=AUTH_COOKIE_NAME,
         value=token,
-        max_age=30 * 24 * 3600,
+        max_age=TOKEN_TTL_SEC,
         samesite="lax",
         httponly=True,
         path="/",
+    )
+    audit_security_event(
+        "auth_login_success",
+        severity="info",
+        request=request,
+        actor=user["user_id"],
+        detail="User logged in.",
+        extra={"username": user["username"]},
     )
     return _build_auth_status(user, user["user_id"])
 
 
 @app.post("/api/auth/logout")
-def auth_logout(response: Response):
-    """Logs out the authenticated user and clears the signed auth cookie."""
+def auth_logout(request: Request, response: Response):
+    """Revokes the active auth token server-side and clears the signed auth cookie."""
+    raw_token = request.cookies.get(AUTH_COOKIE_NAME)
+    user = auth_manager.verify_token(raw_token) if raw_token else None
+    revoked = auth_manager.revoke_token(raw_token)
     response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
+    audit_security_event(
+        "auth_logout",
+        severity="info",
+        request=request,
+        actor=str(user["user_id"]) if user else None,
+        detail="Session logged out.",
+        extra={"token_revoked": revoked},
+    )
     return {"status": "logged_out"}
 
 
 @app.get("/api/user/state", response_model=UserStatePayload)
 def get_user_state(session_id: Optional[str] = Depends(get_session_id)) -> UserStatePayload:
     """Loads persisted theme, drag-drop layout, timers, statuses & preferences for current user/session."""
-    sid = _sanitize_session_id(session_id)
+    sid = _sanitize_session_id(session_id, allow_registered_user=True)
     if not sid:
         return UserStatePayload()
     data = auth_manager.load_user_state(sid)
@@ -487,31 +1104,22 @@ def save_user_state(
     session_id: Optional[str] = Depends(get_session_id),
 ) -> UserStatePayload:
     """Persists theme, drag-drop layout, timers, statuses & preferences for current user/session."""
-    sid = _sanitize_session_id(session_id)
+    sid = _sanitize_session_id(session_id, allow_registered_user=True)
     if not sid:
         return payload
     raw_update = payload.model_dump(exclude_none=True)
-    saved = auth_manager.save_user_state(sid, raw_update)
+    try:
+        saved = auth_manager.save_user_state(sid, raw_update)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(exc))
     return UserStatePayload.model_validate(saved)
-
-
-def _get_checklist_file(session_id: Optional[str]) -> Path:
-    sid = _sanitize_session_id(session_id)
-    if sid:
-        base = USER_WORKSPACES_ROOT / sid
-        base.mkdir(parents=True, exist_ok=True)
-        return base / "checklist.json"
-    return WORKSPACES_ROOT / ".checklist.json"
 
 
 @app.get("/api/checklist", response_model=ChecklistPayload)
 def get_contest_checklist(session_id: Optional[str] = Depends(get_session_id)) -> ChecklistPayload:
-    """Loads persisted contest completion checklist for the active session."""
-    path = _get_checklist_file(session_id)
-    if not path.exists() or not path.is_file():
-        return ChecklistPayload(contests={}, updated_at=None)
+    """Loads persisted contest completion checklist for the active session from SQLite."""
     try:
-        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        raw = auth_manager.load_checklist(session_id)
         if isinstance(raw, dict):
             return ChecklistPayload.model_validate(raw)
     except Exception:
@@ -711,9 +1319,11 @@ def save_contest_checklist(
     payload: ChecklistPayload,
     session_id: Optional[str] = Depends(get_session_id),
 ) -> ChecklistPayload:
-    """Persists contest completion checklist state to disk for the active session."""
-    path = _get_checklist_file(session_id)
-    path.write_text(payload.model_dump_json(indent=2), encoding="utf-8")
+    """Persists contest completion checklist state into SQLite for the active session."""
+    try:
+        auth_manager.save_checklist(session_id, payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(exc))
     return payload
 
 
@@ -726,27 +1336,62 @@ def get_system_status() -> SystemStatus:
         compilers=toolchains,
         workspace_root=str(WORKSPACES_ROOT.resolve()),
         os_name=os.name,
+        linked_practice_count=len(practice_registry.get_linked_paths()),
     )
 
 
 @app.post("/api/contests/upload", response_model=ContestMeta)
 async def upload_contest(file: UploadFile = File(...)) -> ContestMeta:
     """
-    Accepts .zip contest archive, extracts with macOS filtering, scaffolds workspaces,
-    and returns contest metadata.
+    Accepts .zip contest archive, enforces upload size and traversal limits, extracts safely,
+    scaffolds workspaces without executing untrusted generators, and returns contest metadata.
     """
-    if not file.filename.endswith(".zip"):
+    raw_filename = (file.filename or "").strip()
+    if not raw_filename.lower().endswith(".zip"):
+        audit_security_event(
+            "upload_rejected",
+            severity="warning",
+            detail="Rejected non-zip archive upload.",
+            extra={"filename": raw_filename},
+        )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded file must be a .zip archive."
         )
 
-    temp_dir = Path(tempfile.mkdtemp(prefix="local_cp_upload_"))
-    temp_zip = temp_dir / file.filename
+    base_name = Path(raw_filename.replace("\\", "/")).name
+    safe_stem = re.sub(r"[^a-zA-Z0-9_\-]+", "-", Path(base_name).stem).strip("-._")
+    if not safe_stem or safe_stem.upper() in _WINDOWS_RESERVED_STEMS:
+        safe_stem = f"contest-{uuid.uuid4().hex[:8]}"
 
+    temp_dir = Path(tempfile.mkdtemp(prefix="local_cp_upload_"))
+    temp_zip = (temp_dir / f"{safe_stem}.zip").resolve()
+    if not temp_zip.is_relative_to(temp_dir.resolve()):
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        audit_security_event(
+            "upload_rejected",
+            severity="warning",
+            detail="Invalid upload archive path.",
+            extra={"filename": base_name},
+        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid upload filename.")
+
+    total_bytes = 0
     try:
         with open(temp_zip, "wb") as f:
             while chunk := await file.read(1024 * 1024):
+                total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_ZIP_BYTES:
+                    audit_security_event(
+                        "upload_rejected",
+                        severity="warning",
+                        detail=f"Archive upload exceeded {MAX_UPLOAD_ZIP_BYTES // (1024 * 1024)} MB limit.",
+                        extra={"filename": base_name, "bytes": total_bytes},
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        detail=f"Archive upload exceeds {MAX_UPLOAD_ZIP_BYTES // (1024 * 1024)} MB limit.",
+                    )
                 f.write(chunk)
 
         contest_meta = await asyncio.to_thread(
@@ -754,12 +1399,39 @@ async def upload_contest(file: UploadFile = File(...)) -> ContestMeta:
             temp_zip,
             WORKSPACES_ROOT,
             TEMPLATES_DIR,
+            run_generators=False,
+        )
+        audit_security_event(
+            "upload_success",
+            severity="info",
+            detail="Contest archive imported.",
+            extra={"contest_id": contest_meta.contest_id, "bytes": total_bytes},
         )
         return contest_meta
-    except Exception as e:
+    except HTTPException:
+        raise
+    except ValueError as ve:
+        audit_security_event(
+            "upload_rejected",
+            severity="warning",
+            detail=f"Rejected contest archive: {ve}",
+            extra={"filename": base_name},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Rejected contest archive: {ve}",
+        )
+    except Exception:
+        _logger.exception("Failed to extract and parse contest archive")
+        audit_security_event(
+            "upload_error",
+            severity="error",
+            detail="Failed to extract and parse contest archive.",
+            extra={"filename": base_name},
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to extract and parse contest archive: {e}"
+            detail="Failed to extract and parse contest archive.",
         )
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -790,7 +1462,7 @@ async def create_or_shuffle_mock_quiz(
             MOCK_QUIZ_CONTEST_ID,
             seed,
         )
-        sid = _sanitize_session_id(session_id)
+        sid = _sanitize_session_id(session_id, allow_registered_user=True)
         if sid:
             user_mock_dir = USER_WORKSPACES_ROOT / sid / MOCK_QUIZ_CONTEST_ID
             if user_mock_dir.exists():
@@ -798,10 +1470,11 @@ async def create_or_shuffle_mock_quiz(
         return contest_meta
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-    except Exception as e:
+    except Exception:
+        _logger.exception("Failed to generate mock quiz")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to generate mock quiz: {e}",
+            detail="Failed to generate mock quiz.",
         )
 
 
@@ -842,8 +1515,9 @@ def get_linked_practice_folders() -> list[LinkedPracticeFolderItem]:
 
 
 @app.post("/api/practice/folders", response_model=LinkedPracticeFolderItem)
-async def add_linked_practice_folder(payload: LinkPracticeFolderRequest) -> LinkedPracticeFolderItem:
-    """Links an existing local CP practice folder (e.g. E:\\CP Practice) as read-only source."""
+async def add_linked_practice_folder(payload: LinkPracticeFolderRequest, request: Request) -> LinkedPracticeFolderItem:
+    """Links an existing local CP practice folder as read-only copy-on-edit source (localhost only)."""
+    _require_local_request(request, "Linking local directories is restricted to direct localhost requests.")
     try:
         return await asyncio.to_thread(practice_registry.link_folder, payload.path)
     except FileNotFoundError as exc:
@@ -860,8 +1534,9 @@ async def rescan_linked_practice_folders() -> list[LinkedPracticeFolderItem]:
 
 
 @app.delete("/api/practice/folders")
-async def remove_linked_practice_folder(path: str = Query(...)):
-    """Unlinks a local CP practice folder without deleting any original files on disk."""
+async def remove_linked_practice_folder(request: Request, path: str = Query(...)):
+    """Unlinks a local CP practice folder without deleting any original files on disk (localhost only)."""
+    _require_local_request(request, "Unlinking local directories is restricted to direct localhost requests.")
     removed = await asyncio.to_thread(practice_registry.unlink_folder, path)
     if not removed:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Linked folder not found.")
@@ -902,6 +1577,13 @@ async def fetch_all_open_cses_statements():
     return {"success": True, **res}
 
 
+@app.get("/api/practice/bookmarklet-token")
+def get_practice_bookmarklet_token(request: Request):
+    """Returns the per-installation secret token used by the Codeforces/CSES browser bookmarklet."""
+    _require_local_request(request, "Bookmarklet token can only be retrieved from localhost.")
+    return {"token": auth_manager.get_import_token()}
+
+
 @app.post("/api/practice/import-statement", response_model=FetchStatementResult)
 @app.post("/api/practice/import-from-url", response_model=FetchStatementResult)
 async def import_practice_statement(payload: ImportStatementRequest) -> FetchStatementResult:
@@ -909,6 +1591,46 @@ async def import_practice_statement(payload: ImportStatementRequest) -> FetchSta
     Imports HTML/text question statement & sample tests from browser bookmarklet or UI paste.
     Matches explicitly by (contest_id, problem_id) or automatically by external URL.
     """
+    samples = payload.samples or []
+    if len(samples) > MAX_IMPORT_SAMPLES_COUNT:
+        audit_security_event(
+            "payload_limit_exceeded",
+            severity="warning",
+            detail="Imported sample count exceeded maximum limit.",
+            extra={"sample_count": len(samples), "limit": MAX_IMPORT_SAMPLES_COUNT},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Imported sample count exceeds the maximum of {MAX_IMPORT_SAMPLES_COUNT} samples.",
+        )
+    html_bytes = _enforce_text_byte_limit(
+        payload.statement_html, MAX_IMPORT_STATEMENT_BYTES, "Imported statement HTML"
+    )
+    text_bytes = _enforce_text_byte_limit(
+        payload.raw_text, MAX_IMPORT_STATEMENT_BYTES, "Imported statement text"
+    )
+    samples_bytes = sum(
+        _utf8_byte_len(sample.input) + _utf8_byte_len(sample.output)
+        for sample in samples
+    )
+    if (
+        samples_bytes > MAX_IMPORT_STATEMENT_BYTES
+        or (html_bytes + text_bytes + samples_bytes) > MAX_IMPORT_STATEMENT_BYTES
+    ):
+        total_import_bytes = html_bytes + text_bytes + samples_bytes
+        audit_security_event(
+            "payload_limit_exceeded",
+            severity="warning",
+            detail="Imported statement payload exceeded size limit.",
+            extra={"bytes": total_import_bytes, "limit_bytes": MAX_IMPORT_STATEMENT_BYTES},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=(
+                f"Imported statement payload exceeds the "
+                f"{MAX_IMPORT_STATEMENT_BYTES // (1024 * 1024)} MB size limit."
+            ),
+        )
     try:
         return await asyncio.to_thread(
             practice_registry.save_imported_statement,
@@ -1396,13 +2118,125 @@ def _render_plain_markdown_to_html(md_text: str, title: str = "Problem Statement
     return f"<!doctype html><html><head><meta charset='utf-8'><title>{html_lib.escape(title)}</title></head><body><main>{''.join(out)}</main></body></html>"
 
 
-def _inject_obsidian_css(raw_html: str, prob: Optional[ProblemMeta] = None) -> str:
-    """Appends Obsidian Dark Markdown CSS last in document order and optional mock source banner."""
+def _build_statement_csp(csp_nonce: str) -> str:
+    return (
+        "default-src 'self' https://codeforces.com https://cses.fi; "
+        f"script-src 'nonce-{csp_nonce}' 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "font-src 'self' data:; "
+        "img-src * data: https:; "
+        "connect-src 'none'; "
+        "form-action 'none'; "
+        "object-src 'none'; "
+        "base-uri 'none'; "
+        "frame-ancestors 'self'"
+    )
+
+
+_STATEMENT_LIGHT_CSS = """<style id="lc-statement-light-css">
+html[data-statement-theme="light"],
+html[data-statement-theme="light"] body { background: #FFFFFF !important; background-color: #FFFFFF !important; color: #0F172A !important; color-scheme: light !important; }
+html[data-statement-theme="light"] h1,
+html[data-statement-theme="light"] h2,
+html[data-statement-theme="light"] h3,
+html[data-statement-theme="light"] h4,
+html[data-statement-theme="light"] strong,
+html[data-statement-theme="light"] b { color: #0F172A !important; }
+html[data-statement-theme="light"] p,
+html[data-statement-theme="light"] li,
+html[data-statement-theme="light"] span,
+html[data-statement-theme="light"] em { color: #1E293B !important; }
+html[data-statement-theme="light"] header,
+html[data-statement-theme="light"] h2,
+html[data-statement-theme="light"] hr { border-color: #E2E8F0 !important; }
+html[data-statement-theme="light"] .meta-chip,
+html[data-statement-theme="light"] .obsidian-origin-banner,
+html[data-statement-theme="light"] .p-bar-pill { background: #F1F5F9 !important; color: #334155 !important; border-color: #CBD5E1 !important; }
+html[data-statement-theme="light"] code,
+html[data-statement-theme="light"] pre,
+html[data-statement-theme="light"] .io-card,
+html[data-statement-theme="light"] .insight-box,
+html[data-statement-theme="light"] .sample-test,
+html[data-statement-theme="light"] blockquote { background: #F8FAFC !important; color: #0F172A !important; border-color: #CBD5E1 !important; }
+html[data-statement-theme="light"] .io-card .io-header,
+html[data-statement-theme="light"] th { background: #F1F5F9 !important; color: #0F172A !important; border-color: #CBD5E1 !important; }
+html[data-statement-theme="light"] td { background: #FFFFFF !important; color: #1E293B !important; border-color: #CBD5E1 !important; }
+html[data-statement-theme="light"] a { color: #2563EB !important; }
+</style>"""
+
+
+def _build_statement_bridge_html(csp_nonce: str, initial_light: bool, include_katex: bool) -> str:
+    fonts_tag = f'<link rel="stylesheet" href="{LOCAL_FONTS_CSS_URL}" integrity="{LOCAL_FONTS_CSS_SRI}" crossorigin="anonymous">\n'
+    katex_tags = ""
+    if include_katex:
+        katex_tags = build_katex_head_tags(csp_nonce=csp_nonce, include_autorender=True) + "\n"
+    light_flag = "true" if initial_light else "false"
+    return (
+        f'{fonts_tag}'
+        f'{_STATEMENT_LIGHT_CSS}\n'
+        f'{katex_tags}'
+        f'<script id="lc-statement-bridge" nonce="{csp_nonce}">\n'
+        f'if ({light_flag}) document.documentElement.setAttribute("data-statement-theme", "light");\n'
+        'window.addEventListener("message", function (evt) {\n'
+        '  if (evt.source !== window.parent || !evt.data) return;\n'
+        '  if (evt.data.type === "sync_statement_theme") {\n'
+        '    document.documentElement.setAttribute("data-statement-theme", evt.data.isLight ? "light" : "dark");\n'
+        '  }\n'
+        '});\n'
+        'document.addEventListener("click", function (evt) {\n'
+        '  var cpBtn = evt.target && evt.target.closest ? evt.target.closest(".btn-copy-sample") : null;\n'
+        '  if (cpBtn) {\n'
+        '    var card = cpBtn.closest(".io-card");\n'
+        '    var pre = card ? card.querySelector("pre") : null;\n'
+        '    if (pre && navigator.clipboard) {\n'
+        '      navigator.clipboard.writeText(pre.textContent).then(function () {\n'
+        '        var lbl = cpBtn.querySelector("span");\n'
+        '        if (lbl) lbl.textContent = "Copied";\n'
+        '        cpBtn.classList.add("copied");\n'
+        '        setTimeout(function () { if (lbl) lbl.textContent = "Copy"; cpBtn.classList.remove("copied"); }, 1400);\n'
+        '      }).catch(function () {});\n'
+        '    }\n'
+        '    return;\n'
+        '  }\n'
+        '  var actBtn = evt.target && evt.target.closest ? evt.target.closest("[data-action]") : null;\n'
+        '  if (!actBtn) return;\n'
+        '  var act = actBtn.getAttribute("data-action");\n'
+        '  var cid = actBtn.getAttribute("data-contest-id") || "";\n'
+        '  var pid = actBtn.getAttribute("data-problem-id") || "";\n'
+        '  if (act === "open-practice-importer") window.parent.postMessage({ type: "open_practice_importer", contestId: cid, problemId: pid }, "*");\n'
+        '  else if (act === "submit-practice-external") window.parent.postMessage({ type: "submit_practice_external", contestId: cid, problemId: pid }, "*");\n'
+        '});\n'
+        'document.addEventListener("DOMContentLoaded", function () {\n'
+        '  if (window.renderMathInElement) {\n'
+        '    try {\n'
+        '      window.renderMathInElement(document.body, {\n'
+        '        delimiters: [{left:"$$",right:"$$",display:true},{left:"\\\\[",right:"\\\\]",display:true},{left:"$",right:"$",display:false},{left:"\\\\(",right:"\\\\)",display:false}],\n'
+        '        throwOnError: false, strict: false\n'
+        '      });\n'
+        '    } catch (e) {}\n'
+        '  } else if (window.katex) {\n'
+        '    document.querySelectorAll(".math").forEach(function (el) {\n'
+        '      try { window.katex.render(el.textContent, el, { displayMode: el.classList.contains("math-display"), throwOnError: false }); } catch (e) {}\n'
+        '    });\n'
+        '  }\n'
+        '});\n'
+        '</script>'
+    )
+
+
+def _inject_obsidian_css(
+    raw_html: str,
+    prob: Optional[ProblemMeta] = None,
+    *,
+    csp_nonce: str = "",
+    initial_light: bool = False,
+) -> str:
+    """Appends Obsidian Dark Markdown CSS, escaped mock origin banner, and nonced statement bridge."""
     import html as html_lib
 
     html_out = raw_html
     if prob and prob.source_contest_title and "obsidian-origin-banner" not in html_out:
-        origin_text = f"{prob.source_contest_title} &bull; Problem {html_lib.escape(prob.short_name)}"
+        origin_text = f"{html_lib.escape(prob.source_contest_title)} &bull; Problem {html_lib.escape(prob.short_name)}"
         if prob.source_problem_id:
             origin_text += f" ({html_lib.escape(prob.source_problem_id)})"
         banner_html = (
@@ -1416,13 +2250,20 @@ def _inject_obsidian_css(raw_html: str, prob: Optional[ProblemMeta] = None) -> s
         elif re.search(r"<body[^>]*>", html_out, flags=re.IGNORECASE):
             html_out = re.sub(r"(<body[^>]*>)", rf"\1\n{banner_html}", html_out, count=1, flags=re.IGNORECASE)
 
-    if "obsidian-markdown-v2" in html_out:
+    include_katex = ("katex" in html_out.lower()) or ('class="math' in html_out) or ("statement-container" in html_out)
+    injected = ""
+    if "obsidian-markdown-v2" not in html_out:
+        injected += OBSIDIAN_STATEMENT_CSS + "\n"
+    if csp_nonce:
+        injected += _build_statement_bridge_html(csp_nonce, initial_light=initial_light, include_katex=include_katex)
+
+    if not injected:
         return html_out
     if "</body>" in html_out:
-        return html_out.replace("</body>", OBSIDIAN_STATEMENT_CSS + "\n</body>", 1)
+        return html_out.replace("</body>", injected + "\n</body>", 1)
     if "</html>" in html_out:
-        return html_out.replace("</html>", OBSIDIAN_STATEMENT_CSS + "\n</html>", 1)
-    return html_out + "\n" + OBSIDIAN_STATEMENT_CSS
+        return html_out.replace("</html>", injected + "\n</html>", 1)
+    return html_out + "\n" + injected
 
 
 @app.get("/api/problems/{contest_id}/{problem_id}/statement")
@@ -1431,12 +2272,16 @@ async def get_problem_statement(
     problem_id: str,
     format: str = Query(default="auto"),
     embed: int = Query(default=0),
+    theme: str = Query(default="dark"),
 ):
-    """Serves unified dark Markdown/HTML statement by default, or PDF when format='pdf'."""
+    """Serves sanitized Dark/Light Markdown/HTML statement with strict CSP, or PDF when format='pdf'."""
     contest, prob = get_contest_and_problem(contest_id, problem_id)
     problem_dir = _get_shared_problem_dir(contest_id, prob)
     req_fmt = (format or "auto").lower().strip()
+    initial_light = (theme or "").lower().strip() == "light"
     banner_prob = None if embed else prob
+    csp_nonce = secrets.token_urlsafe(16)
+    stmt_headers = {"Content-Security-Policy": _build_statement_csp(csp_nonce)}
 
     pdf_candidates = [problem_dir / "problem.pdf", problem_dir / "statement" / "problem.pdf"]
 
@@ -1454,7 +2299,7 @@ async def get_problem_statement(
     if prob.is_practice and prob.platform == "cses" and not (problem_dir / "statement.html").exists() and req_fmt != "pdf":
         await asyncio.to_thread(practice_registry.fetch_cses_statement, contest_id, prob, True)
 
-    # 1. Prefer HTML statements and wrap/override uniformly in Obsidian Dark Markdown v2
+    # 1. Prefer HTML statements: sanitize untrusted HTML, add trusted banner/CSS/nonced bridge
     for candidate in [problem_dir / "statement.html", problem_dir / "problem.html", problem_dir / "statement" / "problem.html"]:
         if candidate.exists() and candidate.is_file():
             raw_html = candidate.read_text(encoding="utf-8", errors="replace")
@@ -1470,20 +2315,29 @@ async def get_problem_statement(
                     candidate.write_text(raw_html, encoding="utf-8")
                 except OSError:
                     pass
+            raw_html = sanitize_statement_html(raw_html)
             if prob.is_practice:
                 action_bar = practice_registry.render_practice_action_banner(contest, prob)
                 if re.search(r"<body[^>]*>", raw_html, re.IGNORECASE):
                     raw_html = re.sub(r"(<body[^>]*>)", lambda m: m.group(1) + action_bar, raw_html, count=1, flags=re.IGNORECASE)
                 else:
                     raw_html = action_bar + raw_html
-            styled_html = _inject_obsidian_css(raw_html, prob=banner_prob)
-            return HTMLResponse(content=styled_html)
+            styled_html = _inject_obsidian_css(
+                raw_html,
+                prob=banner_prob,
+                csp_nonce=csp_nonce,
+                initial_light=initial_light,
+            )
+            return HTMLResponse(content=styled_html, headers=stmt_headers)
 
     # 2. Markdown fallback if only .md exists
     for candidate in [problem_dir / "problem.md", problem_dir / "statement.md", problem_dir / "statement" / "problem.md"]:
         if candidate.exists() and candidate.is_file():
             md_html = _render_plain_markdown_to_html(candidate.read_text(encoding="utf-8", errors="replace"), title=prob.name)
-            return HTMLResponse(content=_inject_obsidian_css(md_html, prob=banner_prob))
+            return HTMLResponse(
+                content=_inject_obsidian_css(md_html, prob=banner_prob, csp_nonce=csp_nonce, initial_light=initial_light),
+                headers=stmt_headers,
+            )
 
     # 3. PDF-only fallback (try pdftotext -> dark view, else inline PDF)
     for candidate in pdf_candidates:
@@ -1498,7 +2352,10 @@ async def get_problem_statement(
                     ext = subprocess.run([pdftotext_cmd, str(candidate), "-"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
                     if ext.returncode == 0 and ext.stdout.strip():
                         md_html = _render_plain_markdown_to_html(ext.stdout, title=prob.name)
-                        return HTMLResponse(content=_inject_obsidian_css(md_html, prob=banner_prob))
+                        return HTMLResponse(
+                            content=_inject_obsidian_css(md_html, prob=banner_prob, csp_nonce=csp_nonce, initial_light=initial_light),
+                            headers=stmt_headers,
+                        )
                 except Exception:
                     pass
             return FileResponse(
@@ -1509,8 +2366,14 @@ async def get_problem_statement(
 
     if prob.is_practice:
         sample_tests = get_problem_test_cases(problem_dir, suite="sample")
-        overview_html = practice_registry.render_practice_overview_html(contest, prob, sample_tests)
-        return HTMLResponse(content=overview_html)
+        overview_html = practice_registry.render_practice_overview_html(
+            contest,
+            prob,
+            sample_tests,
+            csp_nonce=csp_nonce,
+            initial_light=initial_light,
+        )
+        return HTMLResponse(content=overview_html, headers=stmt_headers)
 
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND,
@@ -1579,7 +2442,7 @@ def _resolve_reference_source(problem_dir: Path, prob: ProblemMeta, ref_path: st
     submissions_root = (problem_dir / "submissions").resolve()
     target_file = (submissions_root / clean_ref).resolve()
 
-    if not str(target_file).startswith(str(submissions_root)):
+    if not target_file.is_relative_to(submissions_root) or target_file.is_symlink():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Illegal path traversal attempt in ref_path."
@@ -1711,6 +2574,7 @@ def update_problem_code(
     session_id: Optional[str] = Depends(get_session_id),
 ) -> CodeResponse:
     """Writes updated source code directly to the user's isolated workspace file on disk."""
+    _enforce_text_byte_limit(payload.code, MAX_CODE_BYTES, "Source code")
     _, prob = get_contest_and_problem(contest_id, problem_id)
     _, workspace_dir, _, _ = get_problem_dirs(contest_id, prob.problem_id, session_id, prob=prob)
 
@@ -1730,6 +2594,79 @@ def update_problem_code(
     )
 
 
+@app.get("/api/problems/{contest_id}/{problem_id}/checker", response_model=CheckerConfigResponse)
+def get_problem_checker(
+    contest_id: str,
+    problem_id: str,
+    session_id: Optional[str] = Depends(get_session_id),
+) -> CheckerConfigResponse:
+    """Returns isolated user custom checker settings plus read-only archive validator previews."""
+    _, prob = get_contest_and_problem(contest_id, problem_id)
+    problem_dir = _get_shared_problem_dir(contest_id, prob)
+    checker_dir = _get_checker_dir(contest_id, prob.problem_id, session_id, prob=prob)
+    meta = _load_checker_meta(checker_dir)
+    lang_key = meta["lang"]
+    src_path = checker_dir / _CHECKER_LANG_FILENAMES[lang_key]
+    code = ""
+    if src_path.exists() and src_path.is_file():
+        code = src_path.read_text(encoding="utf-8", errors="replace")
+    bundled = _read_bundled_validators(problem_dir, prob)
+    return CheckerConfigResponse(
+        lang=lang_key,
+        code=code,
+        enabled=bool(meta["enabled"]),
+        convention=meta["convention"],
+        bundled_files=bundled,
+    )
+
+
+@app.put("/api/problems/{contest_id}/{problem_id}/checker", response_model=CheckerConfigResponse)
+def update_problem_checker(
+    contest_id: str,
+    problem_id: str,
+    payload: CheckerUpdateRequest,
+    session_id: Optional[str] = Depends(get_session_id),
+) -> CheckerConfigResponse:
+    """Persists a user-authored/approved custom checker inside the user's isolated directory."""
+    _enforce_text_byte_limit(payload.code, MAX_CODE_BYTES, "Checker code")
+    _, prob = get_contest_and_problem(contest_id, problem_id)
+    problem_dir = _get_shared_problem_dir(contest_id, prob)
+    checker_dir = _get_checker_dir(contest_id, prob.problem_id, session_id, prob=prob)
+
+    lang_key = _resolve_supported_lang(payload.lang)
+    convention = (payload.convention or "standard").strip().lower()
+    if convention not in _CHECKER_CONVENTIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported checker convention. Supported: 'standard', 'domjudge'.",
+        )
+    if payload.enabled and not (payload.code or "").strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot enable an empty custom checker script.",
+        )
+
+    src_path = checker_dir / _CHECKER_LANG_FILENAMES[lang_key]
+    src_path.write_text(payload.code or "", encoding="utf-8", errors="replace")
+    _save_checker_meta(checker_dir, enabled=bool(payload.enabled), lang=lang_key, convention=convention)
+
+    audit_security_event(
+        "custom_checker_updated",
+        severity="info",
+        detail=f"Updated custom checker ({lang_key}, convention={convention}, enabled={bool(payload.enabled)}).",
+        extra={"contest_id": contest_id, "problem_id": prob.problem_id},
+    )
+
+    bundled = _read_bundled_validators(problem_dir, prob)
+    return CheckerConfigResponse(
+        lang=lang_key,
+        code=payload.code or "",
+        enabled=bool(payload.enabled),
+        convention=convention,
+        bundled_files=bundled,
+    )
+
+
 @app.post("/api/problems/{contest_id}/{problem_id}/open-external")
 def open_external_editor(
     contest_id: str,
@@ -1742,11 +2679,11 @@ def open_external_editor(
     Launches VS Code focusing the active workspace file, or opens the workspace
     directory in Windows File Explorer (only permitted from localhost).
     """
-    if not _is_local_request(request):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Opening local VS Code or File Explorer is only available when accessing from localhost."
-        )
+    _require_local_request(
+        request,
+        "Opening local VS Code or File Explorer is only available when accessing from localhost.",
+        event="external_launch_rejected",
+    )
 
     _, prob = get_contest_and_problem(contest_id, problem_id)
     _, workspace_dir, _, _ = get_problem_dirs(contest_id, prob.problem_id, session_id, prob=prob)
@@ -1757,29 +2694,68 @@ def open_external_editor(
 
     target = payload.target.lower()
     if target == "vscode":
-        code_cmd = shutil.which("code") or "code"
-        try:
-            subprocess.Popen(
-                [code_cmd, str(workspace_dir.resolve()), str(source_file.resolve())],
-                shell=(os.name == "nt"),
-            )
-            return {"success": True, "target": "vscode", "opened_path": str(source_file.resolve())}
-        except Exception as e:
+        code_exe: Optional[str] = None
+        if os.name == "nt":
+            found_code = shutil.which("Code.exe") or shutil.which("code")
+            candidates: list[Path] = []
+            if found_code:
+                fc_path = Path(found_code).resolve()
+                if fc_path.suffix.lower() == ".exe" and fc_path.exists():
+                    candidates.append(fc_path)
+                elif fc_path.suffix.lower() in {".cmd", ".bat"}:
+                    candidates.append(fc_path.parent.parent / "Code.exe")
+            for base_env in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
+                root_dir = os.environ.get(base_env)
+                if root_dir:
+                    candidates.append(Path(root_dir) / "Programs" / "Microsoft VS Code" / "Code.exe")
+                    candidates.append(Path(root_dir) / "Microsoft VS Code" / "Code.exe")
+            for cand in candidates:
+                if cand.exists() and cand.is_file():
+                    code_exe = str(cand)
+                    break
+        else:
+            code_exe = shutil.which("code")
+            if not code_exe and sys.platform == "darwin":
+                mac_cands = [
+                    Path("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"),
+                    Path.home() / "Applications" / "Visual Studio Code.app" / "Contents" / "Resources" / "app" / "bin" / "code",
+                ]
+                for cand in mac_cands:
+                    if cand.exists() and cand.is_file():
+                        code_exe = str(cand)
+                        break
+
+        if not code_exe:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to launch VS Code: {e}"
+                detail="VS Code executable was not found in PATH or standard installation paths.",
+            )
+        try:
+            subprocess.Popen(
+                [code_exe, str(workspace_dir.resolve()), str(source_file.resolve())],
+                shell=False,
+            )
+            return {"success": True, "target": "vscode", "opened_path": str(source_file.resolve())}
+        except Exception:
+            _logger.exception("Failed to launch VS Code")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to launch VS Code.",
             )
     elif target == "explorer":
         try:
             if os.name == "nt":
                 subprocess.Popen(["explorer", str(workspace_dir.resolve())])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(workspace_dir.resolve())])
             else:
                 subprocess.Popen(["xdg-open", str(workspace_dir.resolve())])
             return {"success": True, "target": "explorer", "opened_path": str(workspace_dir.resolve())}
-        except Exception as e:
+        except Exception:
+            _logger.exception("Failed to launch file explorer")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to launch file explorer: {e}"
+                detail="Failed to launch file explorer.",
             )
     else:
         raise HTTPException(
@@ -1800,6 +2776,8 @@ async def stream_judge_execution(
     ref_submission: Optional[str] = None,
     fail_fast: bool = False,
     session_id: Optional[str] = None,
+    compare_mode: Optional[str] = None,
+    float_tolerance: Optional[float] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Async generator executing the test suite and yielding standard SSE frames:
@@ -1883,7 +2861,47 @@ async def stream_judge_execution(
         yield f"event: compile_error\ndata: {json.dumps(error_payload)}\n\n"
         return
 
-    # 3. Discover test cases (apply session sample overrides only when running sample suite)
+    # 3. Resolve comparison mode / compile isolated user custom checker once if active
+    checker_dir = _get_checker_dir(contest_id, prob.problem_id, session_id, prob=prob)
+    try:
+        eff_compare_mode, eff_abs_tol, eff_rel_tol, eff_case_sensitive, checker_meta = _resolve_compare_settings(
+            prob,
+            compare_mode,
+            float_tolerance,
+            checker_dir,
+        )
+    except HTTPException as exc:
+        yield f"event: compile_error\ndata: {json.dumps({'verdict': 'CE', 'error': exc.detail})}\n\n"
+        return
+
+    checker_cmd: Optional[list[str]] = None
+    checker_convention = checker_meta.get("convention", "standard")
+    checker_build_dir: Optional[Path] = None
+
+    if eff_compare_mode == "custom":
+        chk_lang = checker_meta.get("lang", "python")
+        chk_src = checker_dir / _CHECKER_LANG_FILENAMES.get(chk_lang, "checker.py")
+        if not chk_src.exists() or not chk_src.is_file() or not chk_src.read_text(encoding="utf-8", errors="replace").strip():
+            yield f"event: compile_error\ndata: {json.dumps({'verdict': 'CE', 'error': 'Custom checker mode selected, but no checker source code is saved.'})}\n\n"
+            return
+
+        yield f"event: status\ndata: {json.dumps({'stage': 'compiling', 'message': f'Compiling {chk_lang} custom checker...'})}\n\n"
+        checker_build_dir = build_dir / "checker_build"
+        chk_compile = await asyncio.to_thread(
+            compile_source,
+            chk_src,
+            chk_lang,
+            checker_build_dir,
+            512,
+            cfg,
+        )
+        if not chk_compile.success:
+            err_msg = f"Custom Checker Compilation Error:\n{chk_compile.error}"
+            yield f"event: compile_error\ndata: {json.dumps({'verdict': 'CE', 'error': err_msg, 'compile_time_ms': chk_compile.compile_time_ms})}\n\n"
+            return
+        checker_cmd = chk_compile.run_cmd
+
+    # 4. Discover test cases (apply session sample overrides only when running sample suite)
     sample_overrides_dir = (
         _get_sample_overrides_dir(contest_id, prob.problem_id, session_id)
         if suite == "sample"
@@ -1896,7 +2914,7 @@ async def stream_judge_execution(
         sample_overrides_dir=sample_overrides_dir,
         include_custom=(prob.is_practice and suite == "all"),
     )
-    yield f"event: compile_success\ndata: {json.dumps({'total_tests': len(test_cases), 'compile_time_ms': compile_res.compile_time_ms})}\n\n"
+    yield f"event: compile_success\ndata: {json.dumps({'total_tests': len(test_cases), 'compile_time_ms': compile_res.compile_time_ms, 'compare_mode': eff_compare_mode})}\n\n"
 
     passed_count = 0
     max_time_ms = 0.0
@@ -1904,23 +2922,32 @@ async def stream_judge_execution(
     first_failing_verdict: Optional[str] = None
     recorded_results: list[dict] = []
 
-    # 4. Stream test case execution (Parallel or Fail-Fast)
+    def _build_test_runner(tc):
+        return functools.partial(
+            run_single_test,
+            compile_res.run_cmd,
+            tc,
+            build_dir,
+            prob.time_limit_sec,
+            prob.memory_limit_mb,
+            cfg.max_preview_bytes,
+            compare_mode=eff_compare_mode,
+            abs_tol=eff_abs_tol,
+            rel_tol=eff_rel_tol,
+            case_sensitive=eff_case_sensitive,
+            checker_cmd=checker_cmd,
+            checker_convention=checker_convention,
+            checker_build_dir=checker_build_dir,
+        )
+
+    # 5. Stream test case execution (Parallel or Fail-Fast)
     if not fail_fast and len(test_cases) > 4:
         # High-performance parallel worker pool across CPU cores
         workers = min(os.cpu_count() or 4, 8)
         loop = asyncio.get_running_loop()
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             tasks = [
-                loop.run_in_executor(
-                    pool,
-                    run_single_test,
-                    compile_res.run_cmd,
-                    tc,
-                    build_dir,
-                    prob.time_limit_sec,
-                    prob.memory_limit_mb,
-                    cfg.max_preview_bytes,
-                )
+                loop.run_in_executor(pool, _build_test_runner(tc))
                 for tc in test_cases
             ]
             for idx, task in enumerate(asyncio.as_completed(tasks)):
@@ -1942,15 +2969,7 @@ async def stream_judge_execution(
         for idx, tc in enumerate(test_cases):
             yield f"event: test_start\ndata: {json.dumps({'index': idx + 1, 'total': len(test_cases), 'test_name': tc.name})}\n\n"
 
-            res = await asyncio.to_thread(
-                run_single_test,
-                compile_res.run_cmd,
-                tc,
-                build_dir,
-                prob.time_limit_sec,
-                prob.memory_limit_mb,
-                cfg.max_preview_bytes,
-            )
+            res = await asyncio.to_thread(_build_test_runner(tc))
 
             if res.verdict == Verdict.AC.value:
                 passed_count += 1
@@ -2016,6 +3035,13 @@ async def run_judge_stream_post(
     session_id: Optional[str] = Depends(get_session_id),
 ):
     """POST endpoint for real-time Server-Sent Events test case judging stream."""
+    if payload.compare_mode is not None:
+        norm_mode = payload.compare_mode.strip().lower()
+        if norm_mode not in _ALLOWED_COMPARE_MODES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported compare_mode '{payload.compare_mode}'.",
+            )
     return StreamingResponse(
         stream_judge_execution(
             contest_id=payload.contest_id,
@@ -2025,32 +3051,8 @@ async def run_judge_stream_post(
             ref_submission=payload.ref_submission,
             fail_fast=payload.fail_fast,
             session_id=session_id,
-        ),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
-
-
-@app.get("/api/judge/run-stream")
-async def run_judge_stream_get(
-    contest_id: str = Query(...),
-    problem_id: str = Query(...),
-    lang: str = Query(default="python"),
-    suite: str = Query(default="sample"),
-    ref_submission: Optional[str] = Query(default=None),
-    fail_fast: bool = Query(default=False),
-    session_id: Optional[str] = Depends(get_session_id),
-):
-    """GET endpoint for real-time Server-Sent Events test case judging stream."""
-    return StreamingResponse(
-        stream_judge_execution(
-            contest_id=contest_id,
-            problem_id=problem_id,
-            lang=lang,
-            suite=suite,
-            ref_submission=ref_submission,
-            fail_fast=fail_fast,
-            session_id=session_id,
+            compare_mode=payload.compare_mode,
+            float_tolerance=payload.float_tolerance,
         ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -2063,6 +3065,7 @@ async def judge_custom_input(
     session_id: Optional[str] = Depends(get_session_id),
 ) -> CustomRunResult:
     """Executes user code or reference submission against custom stdin text."""
+    _enforce_text_byte_limit(payload.custom_input, MAX_CUSTOM_INPUT_BYTES, "Custom stdin input")
     contest, prob = get_contest_and_problem(payload.contest_id, payload.problem_id)
     problem_dir, workspace_dir, build_dir, _ = get_problem_dirs(
         payload.contest_id, prob.problem_id, session_id, prob=prob
@@ -2184,16 +3187,32 @@ def save_custom_test(
     session_id: Optional[str] = Depends(get_session_id),
 ):
     """Saves or updates a persistent custom testcase in the user's isolated directory."""
+    _enforce_text_byte_limit(payload.input_text, MAX_CUSTOM_INPUT_BYTES, "Custom test input")
+    _enforce_text_byte_limit(payload.expected_text, MAX_CUSTOM_INPUT_BYTES, "Custom test expected output")
     custom_dir, _ = _get_custom_tests_dir(contest_id, problem_id, session_id)
 
     raw_name = payload.name.strip() if payload.name else ""
-    safe_name = re.sub(r"[^a-zA-Z0-9_\-]", "_", raw_name)
+    safe_name = re.sub(r"[^a-zA-Z0-9_\-]", "_", raw_name)[:80]
+    existing_in_files = [
+        f for f in custom_dir.glob("*.in") if f.is_file() and not f.name.startswith("._")
+    ]
     if not safe_name:
-        existing_count = len(list(custom_dir.glob("*.in")))
-        safe_name = f"custom-{existing_count + 1}"
+        safe_name = f"custom-{len(existing_in_files) + 1}"
 
     in_file = custom_dir / f"{safe_name}.in"
     ans_file = custom_dir / f"{safe_name}.ans"
+
+    if not in_file.exists() and len(existing_in_files) >= MAX_CUSTOM_TESTS_PER_PROBLEM:
+        audit_security_event(
+            "resource_quota_exceeded",
+            severity="warning",
+            detail="Custom test count quota exceeded for problem.",
+            extra={"limit": MAX_CUSTOM_TESTS_PER_PROBLEM},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Custom test limit reached (maximum {MAX_CUSTOM_TESTS_PER_PROBLEM} custom tests per problem).",
+        )
 
     in_file.write_text(payload.input_text or "", encoding="utf-8", errors="replace")
     ans_file.write_text(payload.expected_text or "", encoding="utf-8", errors="replace")
@@ -2705,16 +3724,33 @@ async def run_stress_test(
             except HTTPException:
                 pass
         if not ref_candidates:
-            for cand in [
-                workspace_dir / clean_ref,
-                prob_dir / clean_ref,
-                sub_dir / clean_ref,
-                sub_dir / stripped_sub,
-                prob_dir / stripped_sub,
+            ws_root = workspace_dir.resolve()
+            prob_root = prob_dir.resolve()
+            sub_root = sub_dir.resolve()
+            for base_root, cand in [
+                (ws_root, workspace_dir / clean_ref),
+                (prob_root, prob_dir / clean_ref),
+                (sub_root, sub_dir / clean_ref),
+                (sub_root, sub_dir / stripped_sub),
+                (prob_root, prob_dir / stripped_sub),
             ]:
-                if cand.exists() and cand.is_file():
-                    ref_candidates.append(cand)
-                    break
+                try:
+                    resolved_cand = cand.resolve()
+                    if (
+                        resolved_cand.is_relative_to(base_root)
+                        and resolved_cand.exists()
+                        and resolved_cand.is_file()
+                        and not resolved_cand.is_symlink()
+                    ):
+                        ref_candidates.append(resolved_cand)
+                        break
+                except OSError:
+                    continue
+            if not ref_candidates and (".." in clean_ref or ":" in clean_ref):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Illegal path traversal attempt in brute_ref.",
+                )
 
     if not ref_candidates:
         # Check workspace first for custom brute force
@@ -2910,7 +3946,7 @@ def get_visualizer():
 @app.get("/api/export/solved-zip")
 def export_solved_solutions_zip(session_id: Optional[str] = Depends(get_session_id)):
     """Exports all saved AC solutions (and checked contest workspace code) as a ZIP archive."""
-    sid = _sanitize_session_id(session_id)
+    sid = _sanitize_session_id(session_id, allow_registered_user=True)
     buf = io.BytesIO()
     exported_entries: list[str] = []
     written_paths: set[str] = set()
@@ -2922,7 +3958,7 @@ def export_solved_solutions_zip(session_id: Optional[str] = Depends(get_session_
             if not root.exists():
                 continue
             for acc_dir in root.rglob("accepted_code"):
-                if not acc_dir.is_dir():
+                if not acc_dir.is_dir() or acc_dir.is_symlink():
                     continue
                 prob_dir = acc_dir.parent
                 try:
@@ -2931,7 +3967,7 @@ def export_solved_solutions_zip(session_id: Optional[str] = Depends(get_session_
                     continue
                 for lang_fname in LANG_FILENAMES.values():
                     src = acc_dir / lang_fname
-                    if src.exists() and src.is_file():
+                    if src.exists() and src.is_file() and not src.is_symlink():
                         arcname = f"{rel_prob}/{lang_fname}"
                         if arcname not in written_paths:
                             zf.write(src, arcname=arcname)
@@ -2939,32 +3975,31 @@ def export_solved_solutions_zip(session_id: Optional[str] = Depends(get_session_
                             exported_entries.append(arcname)
 
         # 2. Include workspace files for checklist-checked problems if no accepted_code snapshot existed yet
-        checklist_file = _get_checklist_file(session_id)
-        if checklist_file.exists() and checklist_file.is_file():
-            try:
-                raw_cl = json.loads(checklist_file.read_text(encoding="utf-8", errors="replace"))
-                contests_map = raw_cl.get("contests") if isinstance(raw_cl, dict) else {}
-                if isinstance(contests_map, dict):
-                    for cid, cobj in contests_map.items():
-                        probs_map = cobj.get("problems") if isinstance(cobj, dict) else {}
-                        if not isinstance(probs_map, dict):
-                            continue
-                        for pid, pobj in probs_map.items():
-                            if not isinstance(pobj, dict) or not pobj.get("checked"):
-                                continue
-                            try:
-                                _, ws_dir, _, _ = get_problem_dirs(cid, pid, session_id)
-                            except Exception:
-                                continue
-                            for lang_fname in set(LANG_FILENAMES.values()):
-                                src = ws_dir / lang_fname
-                                arcname = f"{cid}/{pid}/{lang_fname}"
-                                if src.exists() and src.is_file() and src.stat().st_size > 0 and arcname not in written_paths:
-                                    zf.write(src, arcname=arcname)
-                                    written_paths.add(arcname)
-                                    exported_entries.append(arcname)
-            except Exception:
-                pass
+        raw_cl = auth_manager.load_checklist(session_id)
+        contests_map = raw_cl.get("contests") if isinstance(raw_cl, dict) else {}
+        if isinstance(contests_map, dict):
+            for cid, cobj in contests_map.items():
+                if not isinstance(cid, str) or ".." in cid or not re.fullmatch(r"[a-zA-Z0-9_\-\.]+", cid):
+                    continue
+                probs_map = cobj.get("problems") if isinstance(cobj, dict) else {}
+                if not isinstance(probs_map, dict):
+                    continue
+                for pid, pobj in probs_map.items():
+                    if not isinstance(pid, str) or ".." in pid or not re.fullmatch(r"[a-zA-Z0-9_\-\.]+", pid):
+                        continue
+                    if not isinstance(pobj, dict) or not pobj.get("checked"):
+                        continue
+                    try:
+                        _, ws_dir, _, _ = get_problem_dirs(cid, pid, session_id)
+                    except Exception:
+                        continue
+                    for lang_fname in set(LANG_FILENAMES.values()):
+                        src = ws_dir / lang_fname
+                        arcname = f"{cid}/{pid}/{lang_fname}"
+                        if src.exists() and src.is_file() and not src.is_symlink() and src.stat().st_size > 0 and arcname not in written_paths:
+                            zf.write(src, arcname=arcname)
+                            written_paths.add(arcname)
+                            exported_entries.append(arcname)
 
         manifest = "Local CP Judge — Exported Solved Solutions\n" + "=" * 48 + "\n"
         manifest += "\n".join(sorted(exported_entries)) if exported_entries else "No accepted/checked solutions found yet."
@@ -2978,13 +4013,15 @@ def export_solved_solutions_zip(session_id: Optional[str] = Depends(get_session_
 
 
 @app.get("/")
-def get_index():
-    """Serves index.html or welcome placeholder if frontend is not yet created."""
+def get_index(request: Request):
+    """Serves index.html or welcome placeholder while ensuring a signed CSRF cookie is set."""
     index_html = STATIC_DIR / "index.html"
     if index_html.exists() and index_html.is_file():
-        return FileResponse(index_html, media_type="text/html")
+        resp = FileResponse(index_html, media_type="text/html")
+        _ensure_csrf_cookie(request, resp)
+        return resp
 
-    return HTMLResponse(
+    resp = HTMLResponse(
         content="""<!DOCTYPE html>
 <html>
 <head><title>Local CP Judge</title></head>
@@ -2994,6 +4031,8 @@ def get_index():
 </body>
 </html>"""
     )
+    _ensure_csrf_cookie(request, resp)
+    return resp
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

@@ -137,7 +137,7 @@ def bootstrap_all(workspaces_root: Path | None = None) -> None:
             print(f"[OK] {zp.stem} ready.")
             continue
         print(f"[EXTRACT] {zp.name} -> {contest_dir} ...")
-        meta = extract_and_parse_contest(zp, ws_root, templates_dir)
+        meta = extract_and_parse_contest(zp, ws_root, templates_dir, run_generators=True)
         nested_dup = contest_dir / zp.stem
         if nested_dup.exists() and nested_dup.is_dir():
             shutil.rmtree(nested_dup, ignore_errors=True)

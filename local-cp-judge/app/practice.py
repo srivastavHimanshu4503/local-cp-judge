@@ -1,15 +1,21 @@
 from __future__ import annotations
 
 import html as html_lib
+import ipaddress
 import json
 import os
 import re
+import socket
 import threading
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urljoin, urlparse
+
+from app.sanitizer import build_katex_head_tags, sanitize_statement_html
+from app.security_log import audit_security_event
 
 from app.models import (
     CfSolvedProblemItem,
@@ -50,9 +56,7 @@ NUM_PREFIX_RE = re.compile(r"^(\d+)[_ ]+(.+)$")
 LETTER_PREFIX_RE = re.compile(r"^([A-Za-z][0-9]?)[_ ]+(.+)$")
 PROB_HASH_SUFFIX_RE = re.compile(r"^\.(.+?)_[0-9a-fA-F]{16,64}\.prob$")
 
-DEFAULT_PRACTICE_CANDIDATES = [
-    r"E:\CP Practice",
-]
+DEFAULT_PRACTICE_CANDIDATES: list[str] = []
 
 CSES_ALIASES = {
     "shortestpath1": "shortestroutes1",
@@ -65,6 +69,127 @@ CSES_ALIASES = {
     "mode": "slidingwindowmode",
     "mex": "slidingwindowmex",
 }
+
+
+ALLOWED_CF_HOSTS = frozenset({"codeforces.com", "www.codeforces.com", "mirror.codeforces.com"})
+ALLOWED_CSES_HOSTS = frozenset({"cses.fi", "www.cses.fi"})
+MAX_REMOTE_FETCH_BYTES = 32 * 1024 * 1024  # 32 MB remote API/HTML cap
+_CF_HANDLE_RE = re.compile(r"^[a-zA-Z0-9_.\-]{1,64}$")
+
+
+def _is_disallowed_ip(ip_str: str) -> bool:
+    ip_obj = ipaddress.ip_address(ip_str)
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _validate_public_https_url(
+    raw_url: Optional[str],
+    allowed_hosts: frozenset[str],
+    *,
+    resolve_dns: bool = True,
+    audit_on_block: bool = True,
+) -> str:
+    """Validates HTTPS URL, allowlisted hostname, no userinfo/non-443 ports, and non-private resolved IPs."""
+    def _reject(reason: str, host: str = "") -> None:
+        if audit_on_block:
+            audit_security_event(
+                "ssrf_blocked",
+                severity="warning",
+                detail=reason,
+                extra={"target_host": host} if host else None,
+            )
+        raise ValueError(reason)
+
+    if not raw_url or not isinstance(raw_url, str):
+        _reject("Missing external URL.")
+    clean_url = raw_url.strip()
+    parsed = urlparse(clean_url)
+    hostname = (parsed.hostname or "").lower()
+    if parsed.scheme.lower() != "https":
+        _reject("Only HTTPS URLs are permitted.", hostname)
+    if parsed.username or parsed.password:
+        _reject("Embedded credentials in URLs are not permitted.", hostname)
+    if parsed.port not in (None, 443):
+        _reject("Only standard HTTPS port 443 is permitted.", hostname)
+    if hostname not in allowed_hosts:
+        _reject(f"Host '{hostname}' is not in outbound allowlist.", hostname)
+
+    if resolve_dns:
+        infos = socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
+        if not infos:
+            _reject(f"Could not resolve host '{hostname}'.", hostname)
+        for info in infos:
+            ip_addr = info[4][0]
+            if _is_disallowed_ip(ip_addr):
+                _reject(f"Blocked non-public IP address resolved for '{hostname}'.", hostname)
+    return clean_url
+
+
+def _is_allowed_https_url(raw_url: Optional[str], allowed_hosts: frozenset[str]) -> bool:
+    try:
+        _validate_public_https_url(raw_url, allowed_hosts, resolve_dns=False, audit_on_block=False)
+        return True
+    except ValueError:
+        return False
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validates every HTTP redirect target against the strict HTTPS/host/public-IP policy."""
+
+    def __init__(self, allowed_hosts: frozenset[str], *, resolve_dns: bool = True) -> None:
+        self.allowed_hosts = allowed_hosts
+        self.resolve_dns = resolve_dns
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target_url = urljoin(req.full_url, newurl)
+        try:
+            _validate_public_https_url(
+                target_url,
+                self.allowed_hosts,
+                resolve_dns=self.resolve_dns,
+                audit_on_block=False,
+            )
+        except Exception as exc:
+            audit_security_event(
+                "ssrf_redirect_blocked",
+                severity="warning",
+                detail=f"Blocked unsafe redirect: {exc}",
+                extra={"target_host": (urlparse(target_url).hostname or "").lower()},
+            )
+            raise urllib.error.HTTPError(
+                target_url,
+                403,
+                f"Blocked unsafe redirect: {exc}",
+                headers,
+                fp,
+            ) from exc
+        return super().redirect_request(req, fp, code, msg, headers, target_url)
+
+
+def _safe_read_https(
+    url: str,
+    allowed_hosts: frozenset[str],
+    *,
+    headers: Optional[dict[str, str]] = None,
+    timeout: int = 15,
+    max_bytes: int = MAX_REMOTE_FETCH_BYTES,
+) -> bytes:
+    """Fetches an allowlisted HTTPS URL with redirect validation, public-IP enforcement, and size limit."""
+    clean_url = _validate_public_https_url(url, allowed_hosts, resolve_dns=True)
+    req = urllib.request.Request(clean_url, headers=headers or {})
+    opener = urllib.request.build_opener(_SafeRedirectHandler(allowed_hosts, resolve_dns=True))
+    with opener.open(req, timeout=timeout) as resp:
+        data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"Remote response exceeded {max_bytes // (1024 * 1024)} MB limit.")
+    return data
 
 
 def _slugify(raw: str) -> str:
@@ -98,7 +223,7 @@ def is_practice_contest_id(contest_id: str) -> bool:
 
 class PracticeRegistry:
     """
-    Manages linked local CP practice root folders (e.g. E:\\CP Practice) in read-only
+    Manages linked local CP practice root folders (e.g. '~/cp-practice') in read-only
     / copy-on-edit mode. Never writes any files into linked user practice directories.
     Caches materialized .cph sample tests, CSES open HTML statements, browser-imported CF
     statements, and CF API metadata cleanly under practice_cache/.
@@ -174,12 +299,18 @@ class PracticeRegistry:
         self._cses_cache = mapping
         self.cses_cache_file.write_text(json.dumps(mapping), encoding="utf-8")
 
+    @staticmethod
+    def _folder_key(raw_path: str) -> str:
+        return os.path.normcase(raw_path.strip())
+
     def get_linked_paths(self) -> list[str]:
         if not self.config_file.exists():
+            env_raw = (os.environ.get("LOCALCP_PRACTICE_DIRS") or "").strip()
+            raw_candidates = [x.strip() for x in env_raw.split(os.pathsep) if x.strip()] if env_raw else list(DEFAULT_PRACTICE_CANDIDATES)
             defaults = [
-                str(Path(p).resolve())
-                for p in DEFAULT_PRACTICE_CANDIDATES
-                if Path(p).exists() and Path(p).is_dir()
+                str(Path(p).expanduser().resolve())
+                for p in raw_candidates
+                if Path(p).expanduser().exists() and Path(p).expanduser().is_dir()
             ]
             self._save_linked_paths(defaults)
             return defaults
@@ -200,7 +331,7 @@ class PracticeRegistry:
             norm = raw.strip()
             if not norm:
                 continue
-            key = norm.lower()
+            key = self._folder_key(norm)
             if key not in seen:
                 seen.add(key)
                 unique.append(norm)
@@ -220,16 +351,20 @@ class PracticeRegistry:
                 threading.Thread(target=_warm_caches, daemon=True).start()
 
     def link_folder(self, folder_path: str) -> LinkedPracticeFolderItem:
-        p = Path((folder_path or "").strip())
+        raw_clean = (folder_path or "").strip()
+        if not raw_clean:
+            raise FileNotFoundError("Please provide a valid practice folder path.")
+        p = Path(raw_clean).expanduser()
         if not p.exists() or not p.is_dir():
             raise FileNotFoundError(f"Directory does not exist: {folder_path}")
         resolved = str(p.resolve())
+        resolved_key = self._folder_key(resolved)
         paths = self.get_linked_paths()
-        if resolved.lower() not in {x.lower() for x in paths}:
+        if resolved_key not in {self._folder_key(x) for x in paths}:
             paths.append(resolved)
             self._save_linked_paths(paths)
         self.rescan_all()
-        sheets_cnt, probs_cnt = self._folder_stats.get(resolved.lower(), (0, 0))
+        sheets_cnt, probs_cnt = self._folder_stats.get(resolved_key, (0, 0))
         return LinkedPracticeFolderItem(
             path=resolved,
             label=p.name or resolved,
@@ -240,10 +375,15 @@ class PracticeRegistry:
 
     def unlink_folder(self, folder_path: str) -> bool:
         raw_clean = (folder_path or "").strip()
-        target = str(Path(raw_clean).resolve()).lower() if raw_clean else ""
-        raw_lower = raw_clean.lower()
+        if not raw_clean:
+            return False
+        target = self._folder_key(str(Path(raw_clean).expanduser().resolve()))
+        raw_key = self._folder_key(raw_clean)
         paths = self.get_linked_paths()
-        new_paths = [p for p in paths if p.lower() != target and p.lower() != raw_lower]
+        new_paths = [
+            p for p in paths
+            if self._folder_key(p) != target and self._folder_key(p) != raw_key
+        ]
         changed = len(new_paths) != len(paths)
         if changed:
             self._save_linked_paths(new_paths)
@@ -254,9 +394,9 @@ class PracticeRegistry:
         self.ensure_scanned()
         items: list[LinkedPracticeFolderItem] = []
         for raw in self.get_linked_paths():
-            p = Path(raw)
+            p = Path(raw).expanduser()
             exists = p.exists() and p.is_dir()
-            resolved_key = (str(p.resolve()) if exists else raw).lower()
+            resolved_key = self._folder_key(str(p.resolve()) if exists else raw)
             sheets_cnt, probs_cnt = self._folder_stats.get(resolved_key, (0, 0))
             items.append(
                 LinkedPracticeFolderItem(
@@ -674,7 +814,7 @@ class PracticeRegistry:
                         root_sheets += 1
                         root_problems += len(problems)
 
-                new_folder_stats[str(resolved_root).lower()] = (root_sheets, root_problems)
+                new_folder_stats[self._folder_key(str(resolved_root))] = (root_sheets, root_problems)
 
             self._sheets_by_id = new_sheets_by_id
             self._folder_stats = new_folder_stats
@@ -692,7 +832,24 @@ class PracticeRegistry:
         return self._sheets_by_id.get(contest_id)
 
     def get_cache_problem_dir(self, contest_id: str, problem_id: str) -> Path:
-        return self.cache_dir / contest_id / problem_id
+        cid = (contest_id or "").strip()
+        pid = (problem_id or "").strip()
+        if (
+            not cid
+            or not pid
+            or ".." in cid
+            or ".." in pid
+            or "/" in cid
+            or "\\" in cid
+            or "/" in pid
+            or "\\" in pid
+        ):
+            raise ValueError("Illegal path traversal component in practice cache directory lookup.")
+        cache_root = self.cache_dir.resolve()
+        target = (cache_root / cid / pid).resolve()
+        if not target.is_relative_to(cache_root) or target == cache_root:
+            raise ValueError("Practice cache path escapes cache directory.")
+        return target
 
     def enrich_from_cf_api(self, force_refresh: bool = False, rescan: bool = True) -> tuple[bool, int, str]:
         """
@@ -704,13 +861,13 @@ class PracticeRegistry:
         if existing_by_key and (existing.get("by_title")) and not force_refresh:
             return True, len(existing_by_key), f"Loaded {len(existing_by_key)} Codeforces problems from local cache."
 
-        req = urllib.request.Request(
-            "https://codeforces.com/api/problemset.problems",
-            headers={"User-Agent": "LocalCPJudge/1.0 (+https://codeforces.com/apiHelp)"},
-        )
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
+            raw = _safe_read_https(
+                "https://codeforces.com/api/problemset.problems",
+                ALLOWED_CF_HOSTS,
+                headers={"User-Agent": "LocalCPJudge/1.0 (+https://codeforces.com/apiHelp)"},
+                timeout=15,
+            ).decode("utf-8", errors="replace")
             payload = json.loads(raw)
             if payload.get("status") != "OK":
                 return False, len(existing_by_key), f"Codeforces API returned status: {payload.get('comment', 'error')}"
@@ -751,13 +908,13 @@ class PracticeRegistry:
         if existing and not force_refresh:
             return True, len(existing), f"Loaded {len(existing)} CSES tasks from cache."
 
-        req = urllib.request.Request(
-            "https://cses.fi/problemset/",
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"},
-        )
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                html_text = resp.read().decode("utf-8", errors="replace")
+            html_text = _safe_read_https(
+                "https://cses.fi/problemset/",
+                ALLOWED_CSES_HOSTS,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"},
+                timeout=15,
+            ).decode("utf-8", errors="replace")
             matches = re.findall(r'<a\s+href="/problemset/task/(\d+)"[^>]*>([^<]+)</a>', html_text)
             mapping: dict[str, dict[str, str]] = {}
             for tid, name in matches:
@@ -785,25 +942,25 @@ class PracticeRegistry:
         Scrapes and caches full HTML statement, constraints, KaTeX math, and sample examples
         from open CSES task pages (HTTP 200).
         """
-        if not prob.external_url or "/task/" not in prob.external_url:
+        if not _is_allowed_https_url(prob.external_url, ALLOWED_CSES_HOSTS) or "/task/" not in (prob.external_url or ""):
             self.enrich_from_cses_list(force_refresh=True, rescan=True)
             sheet = self.get_sheet(contest_id)
             prob = next((p for p in sheet.problems if p.problem_id == prob.problem_id), prob) if sheet else prob
 
-        if not prob.external_url or "/task/" not in prob.external_url:
+        if not _is_allowed_https_url(prob.external_url, ALLOWED_CSES_HOSTS) or "/task/" not in (prob.external_url or ""):
             return FetchStatementResult(
                 success=False,
-                message=f"Could not match CSES task URL automatically for '{prob.name}'.",
+                message=f"Could not match valid CSES HTTPS task URL automatically for '{prob.name}'.",
                 problem=prob,
             )
 
         try:
-            req = urllib.request.Request(
-                prob.external_url,
+            raw_html = _safe_read_https(
+                prob.external_url or "",
+                ALLOWED_CSES_HOSTS,
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"},
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                raw_html = resp.read().decode("utf-8", errors="replace")
+                timeout=15,
+            ).decode("utf-8", errors="replace")
         except Exception as exc:
             return FetchStatementResult(success=False, message=f"Failed fetching CSES page: {exc}", problem=prob)
 
@@ -821,17 +978,17 @@ class PracticeRegistry:
             end_idx = tail.find('<div class="nav')
         md_block = tail[:end_idx + 6] if end_idx > 0 else tail
 
-        constraints_html = constraints_m.group(1) if constraints_m else ""
-        # Fix relative image links if any
+        constraints_html = sanitize_statement_html(constraints_m.group(1)) if constraints_m else ""
+        # Fix relative image links if any, then sanitize untrusted HTML elements/scripts/attributes
         md_block = re.sub(r'src="/', 'src="https://cses.fi/', md_block)
+        md_block = sanitize_statement_html(md_block)
 
         doc_html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <title>{html_lib.escape(prob.name)}</title>
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.css">
-  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js"></script>
+{build_katex_head_tags(include_autorender=False, indent="  ")}
 </head>
 <body>
   <main class="statement-container">
@@ -933,7 +1090,7 @@ class PracticeRegistry:
                 sheet = self.get_sheet(contest_id) or sheet
                 prob = next((p for p in sheet.problems if p.problem_id == problem_id), prob)
 
-        if not prob.external_url or "codeforces.com" not in prob.external_url.lower():
+        if not _is_allowed_https_url(prob.external_url, ALLOWED_CF_HOSTS):
             return FetchStatementResult(
                 success=True,
                 enriched_metadata=enriched,
@@ -946,15 +1103,15 @@ class PracticeRegistry:
 
         # Polite GET against Codeforces page (stops cleanly on HTTP 403/Turnstile; zero bypass!)
         try:
-            req = urllib.request.Request(
-                prob.external_url,
+            html_body = _safe_read_https(
+                prob.external_url or "",
+                ALLOWED_CF_HOSTS,
                 headers={
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0",
                     "Accept": "text/html,application/xhtml+xml",
                 },
-            )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                html_body = resp.read().decode("utf-8", errors="replace")
+                timeout=10,
+            ).decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             if exc.code in (403, 429, 503):
                 return FetchStatementResult(
@@ -1070,15 +1227,14 @@ class PracticeRegistry:
 
         # Clean stray blank spacer paragraphs CF leaves at the bottom
         body_html = re.sub(r"<p>\s*(?:&nbsp;)?\s*</p>", "", body_html, flags=re.IGNORECASE)
+        body_html = sanitize_statement_html(body_html)
 
         return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <title>{html_lib.escape(title)}</title>
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.css">
-  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js"></script>
-  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/contrib/auto-render.min.js"></script>
+{build_katex_head_tags(include_autorender=True, indent="  ")}
   <script>
     document.addEventListener("DOMContentLoaded", function() {{
       if (window.renderMathInElement) {{
@@ -1156,9 +1312,7 @@ class PracticeRegistry:
 <head>
   <meta charset="UTF-8">
   <title>{html_lib.escape(title)}</title>
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.css">
-  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js"></script>
-  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/contrib/auto-render.min.js"></script>
+{build_katex_head_tags(include_autorender=True, indent="  ")}
   <script>
     document.addEventListener("DOMContentLoaded", function() {{
       if (window.renderMathInElement) {{
@@ -1300,16 +1454,22 @@ class PracticeRegistry:
         clean_handle = (handle or "").strip()
         if not clean_handle:
             return CfVerdictSyncResponse(success=False, handle="", message="Please enter your Codeforces handle.")
+        if not _CF_HANDLE_RE.match(clean_handle):
+            return CfVerdictSyncResponse(success=False, handle=clean_handle, message="Invalid Codeforces handle format.")
 
         # Persist handle cleanly
         self.save_settings(PracticeSettings(cf_handle=clean_handle))
         self.ensure_scanned()
 
-        api_url = f"https://codeforces.com/api/user.status?handle={urllib.request.quote(clean_handle)}&from=1&count=2500"
+        api_url = f"https://codeforces.com/api/user.status?handle={urllib.request.quote(clean_handle, safe='')}&from=1&count=2500"
         try:
-            req = urllib.request.Request(api_url, headers={"User-Agent": "LocalCPJudge/1.0"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            raw = _safe_read_https(
+                api_url,
+                ALLOWED_CF_HOSTS,
+                headers={"User-Agent": "LocalCPJudge/1.0"},
+                timeout=15,
+            ).decode("utf-8", errors="replace")
+            payload = json.loads(raw)
         except urllib.error.HTTPError as exc:
             return CfVerdictSyncResponse(
                 success=False,
@@ -1391,7 +1551,7 @@ class PracticeRegistry:
         if prob.cf_submit_url or prob.external_url:
             lbl_sub = "Submit CF" if prob.platform == "codeforces" else ("Submit CSES" if prob.platform == "cses" else "Submit Ext")
             submit_btn = (
-                f'<button type="button" onclick="window.parent.postMessage({{type:\'submit_practice_external\',contestId:\'{html_lib.escape(contest.contest_id)}\',problemId:\'{html_lib.escape(prob.problem_id)}\'}},\'*\')" '
+                f'<button type="button" data-action="submit-practice-external" data-contest-id="{html_lib.escape(contest.contest_id)}" data-problem-id="{html_lib.escape(prob.problem_id)}" '
                 f'style="background:#10b981;color:#052e16;font-weight:600;border:1px solid #34d399;border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer;">{lbl_sub} &#8599;</button>'
             )
         rating_pill = f'<span class="p-bar-pill p-bar-rate">{prob.rating}</span>' if prob.rating else ""
@@ -1405,7 +1565,7 @@ class PracticeRegistry:
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             {submit_btn}
             {ext_link}
-            <button type="button" onclick="window.parent.postMessage({{type:'open_practice_importer',contestId:'{html_lib.escape(contest.contest_id)}',problemId:'{html_lib.escape(prob.problem_id)}'}},'*')" style="background:#333333;color:#e4e4e7;border:1px solid rgba(255,255,255,0.12);border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer;">Re-Import / Paste</button>
+            <button type="button" data-action="open-practice-importer" data-contest-id="{html_lib.escape(contest.contest_id)}" data-problem-id="{html_lib.escape(prob.problem_id)}" style="background:#333333;color:#e4e4e7;border:1px solid rgba(255,255,255,0.12);border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer;">Re-Import / Paste</button>
           </div>
         </div>
         """
@@ -1415,11 +1575,15 @@ class PracticeRegistry:
         contest: ContestMeta,
         prob: ProblemMeta,
         sample_tests: list[TestCaseInfo],
+        csp_nonce: str = "",
+        initial_light: bool = False,
     ) -> str:
         """
         Generates an interactive Obsidian Dark HTML overview card when no cached statement exists yet,
         with direct Codeforces/CSES links, Fetch button, and Paste/Bookmarklet importer trigger.
         """
+        nonce_attr = f' nonce="{html_lib.escape(csp_nonce)}"' if csp_nonce else ""
+        light_js = "true" if initial_light else "false"
         title_esc = html_lib.escape(prob.name)
         sheet_esc = html_lib.escape(contest.title)
         root_esc = html_lib.escape(prob.practice_root or "")
@@ -1450,18 +1614,18 @@ class PracticeRegistry:
         fetch_btn_html = ""
         if prob.platform == "cses":
             fetch_btn_html = (
-                '<button type="button" id="btn-inline-fetch-cf" class="p-action-btn p-action-secondary" '
-                'onclick="syncExternalStatement()">Fetch CSES Statement</button>'
+                f'<button type="button" id="btn-inline-fetch-cf" class="p-action-btn p-action-secondary" '
+                f'data-action="fetch-practice-statement" data-contest-id="{html_lib.escape(contest.contest_id)}" data-problem-id="{html_lib.escape(prob.problem_id)}">Fetch CSES Statement</button>'
             )
         elif prob.platform == "codeforces":
             fetch_btn_html = (
-                '<button type="button" id="btn-inline-fetch-cf" class="p-action-btn p-action-secondary" '
-                'onclick="syncExternalStatement()">Sync CF Info</button>'
+                f'<button type="button" id="btn-inline-fetch-cf" class="p-action-btn p-action-secondary" '
+                f'data-action="fetch-practice-statement" data-contest-id="{html_lib.escape(contest.contest_id)}" data-problem-id="{html_lib.escape(prob.problem_id)}">Sync CF Info</button>'
             )
 
         import_btn_html = (
             f'<button type="button" class="p-action-btn p-action-secondary" '
-            f'onclick="window.parent.postMessage({{type:\'open_practice_importer\',contestId:\'{html_lib.escape(contest.contest_id)}\',problemId:\'{html_lib.escape(prob.problem_id)}\'}},\'*\')">'
+            f'data-action="open-practice-importer" data-contest-id="{html_lib.escape(contest.contest_id)}" data-problem-id="{html_lib.escape(prob.problem_id)}">'
             f'Import / Paste Statement &amp; Bookmarklet</button>'
         )
 
@@ -1580,6 +1744,15 @@ class PracticeRegistry:
     .p-empty-samples {{
       background: #262626; border: 1px dashed rgba(255,255,255,0.16); border-radius: 8px; padding: 16px; color: #a1a1aa; font-size: 13.5px;
     }}
+    html[data-statement-theme="light"] body {{ background: #FFFFFF; color: #0F172A; }}
+    html[data-statement-theme="light"] h1 {{ color: #0F172A; }}
+    html[data-statement-theme="light"] .p-header {{ border-bottom-color: #E2E8F0; }}
+    html[data-statement-theme="light"] .p-badge {{ background: #F1F5F9; border-color: #CBD5E1; color: #334155; }}
+    html[data-statement-theme="light"] .p-info-box,
+    html[data-statement-theme="light"] .p-sample-card,
+    html[data-statement-theme="light"] .p-empty-samples {{ background: #F8FAFC; border-color: #CBD5E1; color: #334155; }}
+    html[data-statement-theme="light"] .p-io-pre {{ background: #FFFFFF; border-color: #CBD5E1; color: #0F172A; }}
+    html[data-statement-theme="light"] .p-sample-title {{ color: #0F172A; }}
   </style>
 </head>
 <body class="obsidian-markdown-v2">
@@ -1611,31 +1784,35 @@ class PracticeRegistry:
 
   {samples_html}
 
-  <script>
-    async function syncExternalStatement() {{
-      const btn = document.getElementById("btn-inline-fetch-cf");
-      const status = document.getElementById("cf-sync-status");
-      if (!btn || !status) return;
-      btn.disabled = true;
-      btn.textContent = "Syncing...";
-      status.style.display = "block";
-      status.textContent = "Fetching from external judge...";
-      try {{
-        const res = await fetch("/api/problems/{html_lib.escape(contest.contest_id)}/{html_lib.escape(prob.problem_id)}/fetch-statement", {{
-          method: "POST"
-        }});
-        const data = await res.json();
-        status.textContent = data.message || "Done.";
-        if (data.enriched_metadata || data.statement_fetched) {{
-          try {{ window.parent.postMessage({{ type: "practice_problem_updated", contestId: "{html_lib.escape(contest.contest_id)}", problemId: "{html_lib.escape(prob.problem_id)}" }}, "*"); }} catch (e) {{}}
-          setTimeout(() => location.reload(), 650);
-        }}
-      }} catch (err) {{
-        status.textContent = "Failed: " + err.message;
-      }} finally {{
-        btn.disabled = false;
+  <script{nonce_attr}>
+    if ({light_js}) document.documentElement.setAttribute("data-statement-theme", "light");
+    window.addEventListener("message", function (evt) {{
+      if (evt.source !== window.parent || !evt.data) return;
+      if (evt.data.type === "sync_statement_theme") {{
+        document.documentElement.setAttribute("data-statement-theme", evt.data.isLight ? "light" : "dark");
       }}
-    }}
+    }});
+    document.addEventListener("click", function (evt) {{
+      const btn = evt.target && evt.target.closest ? evt.target.closest("[data-action]") : null;
+      if (!btn) return;
+      const action = btn.getAttribute("data-action");
+      const cid = btn.getAttribute("data-contest-id") || "";
+      const pid = btn.getAttribute("data-problem-id") || "";
+      if (action === "open-practice-importer") {{
+        window.parent.postMessage({{ type: "open_practice_importer", contestId: cid, problemId: pid }}, "*");
+      }} else if (action === "submit-practice-external") {{
+        window.parent.postMessage({{ type: "submit_practice_external", contestId: cid, problemId: pid }}, "*");
+      }} else if (action === "fetch-practice-statement") {{
+        const status = document.getElementById("cf-sync-status");
+        btn.disabled = true;
+        btn.textContent = "Syncing...";
+        if (status) {{
+          status.style.display = "block";
+          status.textContent = "Fetching from external judge...";
+        }}
+        window.parent.postMessage({{ type: "fetch_practice_statement", contestId: cid, problemId: pid }}, "*");
+      }}
+    }});
   </script>
 </body>
 </html>

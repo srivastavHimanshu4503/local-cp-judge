@@ -5,16 +5,24 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 
 APP_ROOT = Path(__file__).resolve().parent
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
-from app.main import USER_WORKSPACES_ROOT  # noqa: E402
+import launch_desktop  # noqa: E402
+from app.comparator import compare_outputs_tokens  # noqa: E402
+from app.main import TEMPLATES_DIR, USER_WORKSPACES_ROOT, WORKSPACES_ROOT  # noqa: E402
+from app.parser import parse_contest_dir  # noqa: E402
+from app.runner import _resolve_python_command, check_toolchains, kill_process_tree, run_custom_checker  # noqa: E402
+from scripts.build_release import build_release  # noqa: E402
 
 
 def _find_free_port() -> int:
@@ -91,6 +99,11 @@ def main() -> int:
         assert 'id="btn-mode-practice"' in home_text
         assert 'id="btn-mode-contest"' in home_text
         assert 'id="description-origin-header"' in home_text
+        assert 'id="compare-mode-select"' in home_text
+        assert 'id="btn-open-checker"' in home_text
+        assert 'id="checker-modal"' in home_text
+        assert 'id="lc-banner-review-strip"' in home_text
+        assert 'data-checklist-filter="reviews"' in home_text
         assert 'id="btn-contest-checklist"' in home_text
         assert 'id="contest-checklist-modal"' in home_text
 
@@ -123,10 +136,106 @@ def main() -> int:
         sc, _, sys_bytes = _get(base_url, "/api/system/status")
         assert sc == 200
         sys_data = json.loads(sys_bytes.decode("utf-8"))
-        print("System status:", sc, sys_data["os_name"], "C++ ready:", sys_data["compilers"].get("cpp", {}).get("available"))
+        print(
+            "System status:",
+            sc,
+            sys_data["os_name"],
+            "C++ ready:",
+            sys_data["compilers"].get("cpp", {}).get("available"),
+            "Linked practice:",
+            sys_data.get("linked_practice_count"),
+        )
         assert sys_data["compilers"].get("cpp", {}).get("available") is True
+        assert isinstance(sys_data.get("linked_practice_count"), int)
 
-        # Linked Practice Folders verification (E:\CP Practice)
+        # Synthetic Cross-Platform Practice Folder Verification (runs in CI without personal paths)
+        syn_tmp = Path(tempfile.mkdtemp(prefix="ci_practice_"))
+        syn_sheet_id = None
+        try:
+            syn_sheet_dir = syn_tmp / "CiSheet"
+            syn_cph_dir = syn_sheet_dir / ".cph"
+            syn_cph_dir.mkdir(parents=True, exist_ok=True)
+            syn_py = syn_sheet_dir / "A_1001.py"
+            syn_cpp = syn_sheet_dir / "B_1002.cpp"
+            syn_py.write_text("a, b = map(int, input().split())\nprint(a + b)\n", encoding="utf-8")
+            syn_cpp.write_text("#include <iostream>\nint main(){ long long a, b; std::cin >> a >> b; std::cout << a * b << \"\\n\"; }\n", encoding="utf-8")
+            (syn_cph_dir / ".A_1001.py_0123456789abcdef0123456789abcdef.prob").write_text(
+                json.dumps({
+                    "name": "A. Sum",
+                    "tests": [{"id": 1, "input": "2 3\n", "output": "5\n"}],
+                    "timeLimit": 5000,
+                    "memoryLimit": 256,
+                    "srcPath": str(syn_py),
+                }),
+                encoding="utf-8",
+            )
+            (syn_cph_dir / ".B_1002.cpp_0123456789abcdef0123456789abcdef.prob").write_text(
+                json.dumps({
+                    "name": "B. Mul",
+                    "tests": [{"id": 1, "input": "4 5\n", "output": "20\n"}],
+                    "timeLimit": 5000,
+                    "memoryLimit": 256,
+                    "srcPath": str(syn_cpp),
+                }),
+                encoding="utf-8",
+            )
+
+            link_sc, link_data = _request_json(base_url, "/api/practice/folders", method="POST", payload={"path": str(syn_tmp)})
+            assert link_sc == 200 and link_data["sheet_count"] == 1 and link_data["problem_count"] == 2, f"Synthetic link failed: {link_data}"
+
+            _, _, syn_contests_raw = _get(base_url, "/api/contests")
+            syn_sheets = [
+                c for c in json.loads(syn_contests_raw.decode("utf-8"))
+                if c.get("is_practice") and c.get("practice_root") == str(syn_tmp.resolve())
+            ]
+            assert len(syn_sheets) == 1, f"Expected synthetic practice sheet in /api/contests, got {syn_sheets}"
+            syn_sheet_id = syn_sheets[0]["contest_id"]
+
+            orig_py_bytes = syn_py.read_bytes()
+            sc_py_get, _, py_get_raw = _get(base_url, f"/api/problems/{syn_sheet_id}/A_1001/code?lang=python", headers=headers)
+            assert sc_py_get == 200
+            py_code = json.loads(py_get_raw.decode("utf-8"))["code"]
+            sc_py_put, _ = _request_json(
+                base_url,
+                f"/api/problems/{syn_sheet_id}/A_1001/code",
+                method="PUT",
+                payload={"lang": "python", "code": py_code + "\n# synthetic copy-on-edit"},
+                headers=headers,
+            )
+            assert sc_py_put == 200
+            assert syn_py.read_bytes() == orig_py_bytes, "Original synthetic practice source MUST stay untouched!"
+
+            sc_j1, j1_data = _request_json(
+                base_url,
+                "/api/judge/custom",
+                method="POST",
+                payload={"contest_id": syn_sheet_id, "problem_id": "A_1001", "lang": "python", "custom_input": "7 8\n"},
+                headers=headers,
+                timeout=30,
+            )
+            assert sc_j1 == 200 and j1_data.get("stdout_preview", "").strip() == "15", f"Expected 15 from Python practice run: {j1_data}"
+
+            sc_j2, j2_data = _request_json(
+                base_url,
+                "/api/judge/custom",
+                method="POST",
+                payload={"contest_id": syn_sheet_id, "problem_id": "B_1002", "lang": "cpp", "custom_input": "6 7\n"},
+                headers=headers,
+                timeout=45,
+            )
+            assert sc_j2 == 200 and j2_data.get("stdout_preview", "").strip() == "42", f"Expected 42 from C++ practice run: {j2_data}"
+            print("Verified synthetic practice folder onboarding, copy-on-edit, Python & C++ execution!")
+        finally:
+            _request_json(
+                base_url,
+                f"/api/practice/folders?path={urllib.parse.quote(str(syn_tmp), safe='')}",
+                method="DELETE",
+            )
+            if syn_sheet_id:
+                shutil.rmtree(APP_ROOT / "practice_cache" / syn_sheet_id, ignore_errors=True)
+            shutil.rmtree(syn_tmp, ignore_errors=True)
+
+        # Linked Practice Folders verification (local folders if configured)
         pf_sc, _, pf_bytes = _get(base_url, "/api/practice/folders")
         assert pf_sc == 200
         linked_folders = json.loads(pf_bytes.decode("utf-8"))
@@ -167,12 +276,21 @@ def main() -> int:
                 assert p_resp.status == 200
             assert orig_cpp.read_bytes() == orig_bytes_before, "Original E:\\CP Practice file MUST remain untouched!"
 
-            # Run SSE sample judging with C++ (g++)
-            run_sc, _, run_sse = _get(
-                base_url,
-                f"/api/judge/run-stream?contest_id={bs_sheet['contest_id']}&problem_id={eq_prob['problem_id']}&lang=cpp&suite=sample",
-                headers=headers,
+            # Run SSE sample judging with C++ (g++) via POST /api/judge/run-stream
+            cpp_req = urllib.request.Request(
+                base_url + "/api/judge/run-stream",
+                data=json.dumps({
+                    "contest_id": bs_sheet["contest_id"],
+                    "problem_id": eq_prob["problem_id"],
+                    "lang": "cpp",
+                    "suite": "sample",
+                }).encode("utf-8"),
+                headers={**headers, "Content-Type": "application/json"},
+                method="POST",
             )
+            with urllib.request.urlopen(cpp_req, timeout=45) as r_resp:
+                run_sc = r_resp.status
+                run_sse = r_resp.read()
             assert run_sc == 200
             sse_text = run_sse.decode("utf-8", errors="replace")
             assert '"overall_verdict":"AC"' in sse_text or '"overall_verdict": "AC"' in sse_text, f"Expected C++ AC in SSE: {sse_text}"
@@ -184,11 +302,20 @@ def main() -> int:
             a1904 = next((p for p in tle900["problems"] if p["problem_id"] == "A_1904"), None)
             assert a1904 is not None and a1904["platform"] == "codeforces" and "codeforces.com/problemset/problem/1904/A" in (a1904.get("external_url") or "")
             assert "problemset/submit/1904/A" in (a1904.get("cf_submit_url") or "")
-            py_run_sc, _, py_sse = _get(
-                base_url,
-                f"/api/judge/run-stream?contest_id={tle900['contest_id']}&problem_id=A_1904&lang=python&suite=sample",
-                headers=headers,
+            py_req = urllib.request.Request(
+                base_url + "/api/judge/run-stream",
+                data=json.dumps({
+                    "contest_id": tle900["contest_id"],
+                    "problem_id": "A_1904",
+                    "lang": "python",
+                    "suite": "sample",
+                }).encode("utf-8"),
+                headers={**headers, "Content-Type": "application/json"},
+                method="POST",
             )
+            with urllib.request.urlopen(py_req, timeout=45) as p_resp:
+                py_run_sc = p_resp.status
+                py_sse = p_resp.read()
             assert py_run_sc == 200
             py_sse_text = py_sse.decode("utf-8", errors="replace")
             assert '"overall_verdict":"AC"' in py_sse_text or '"overall_verdict": "AC"' in py_sse_text
@@ -324,6 +451,257 @@ def main() -> int:
             f"\nVERIFICATION TOTALS: {len(contests)} Contests, {total_problems} Problems, "
             f"{total_samples} Samples, {total_secrets} Secrets."
         )
+
+        # Verify Step 3: Float/token comparator, isolated custom checker, and SM-2 review state persistence
+        with tempfile.TemporaryDirectory(prefix="step3_cmp_tmp_") as cmp_tmp:
+            cmp_dir = Path(cmp_tmp)
+            f_exp = cmp_dir / "exp.txt"
+            f_act = cmp_dir / "act.txt"
+            f_exp.write_text("1 2\n3 4\n3.14159265\n", encoding="utf-8")
+            f_act.write_text("1\n2  3\n4\n3.14159200\n", encoding="utf-8")
+            ok_flt, msg_flt = compare_outputs_tokens(f_act, f_exp, abs_tol=1e-6, rel_tol=1e-6)
+            assert ok_flt, f"Expected float token match, got: {msg_flt}"
+            ok_strict_tok, _ = compare_outputs_tokens(f_act, f_exp)
+            assert not ok_strict_tok, "Strict tokens without tolerance should reject 3.14159200 vs 3.14159265"
+
+            f_nan = cmp_dir / "nan.txt"
+            f_nan.write_text("nan\n", encoding="utf-8")
+            ok_nan, _ = compare_outputs_tokens(f_nan, f_nan, abs_tol=1e-6, rel_tol=1e-6, case_sensitive=True)
+            assert ok_nan, "Identical string tokens ('nan' vs 'nan') should match literally"
+            f_nan_num = cmp_dir / "num.txt"
+            f_nan_num.write_text("0.0\n", encoding="utf-8")
+            ok_nan2, _ = compare_outputs_tokens(f_nan, f_nan_num, abs_tol=1e-6, rel_tol=1e-6)
+            assert not ok_nan2, "'nan' must never float-match 0.0"
+
+            # Custom checker TLE watchdog verification
+            sleep_chk = cmp_dir / "sleep_chk.py"
+            f_in_tle = cmp_dir / "t.in"
+            f_in_tle.write_text("1\n", encoding="utf-8")
+            sleep_chk.write_text("import time\ntime.sleep(5)\n", encoding="utf-8")
+            tle_ok, tle_msg = run_custom_checker(
+                [sys.executable, "-u", str(sleep_chk)],
+                f_in_tle,
+                f_exp,
+                f_act,
+                cmp_dir,
+                timeout_sec=0.35,
+            )
+            assert not tle_ok and "Time Limit Exceeded" in tle_msg, f"Unexpected checker timeout output: {tle_msg}"
+
+        def _run_sse(payload: dict) -> tuple[int, dict]:
+            req = urllib.request.Request(
+                base_url + "/api/judge/run-stream",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={**headers, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw_text = resp.read().decode("utf-8", errors="replace")
+            summary_obj = {}
+            for block in raw_text.split("\n\n"):
+                lines = block.splitlines()
+                ev = ""
+                data_s = ""
+                for ln in lines:
+                    if ln.startswith("event:"):
+                        ev = ln[6:].strip()
+                    elif ln.startswith("data:"):
+                        data_s += ln[5:].strip()
+                if ev == "summary" and data_s:
+                    summary_obj = json.loads(data_s)
+                elif ev == "compile_error" and data_s:
+                    summary_obj = {"overall_verdict": "CE", "error": json.loads(data_s).get("error", "")}
+            return 200, summary_obj
+
+        syn_cid = "_step3_verify_contest"
+        syn_dir = WORKSPACES_ROOT / syn_cid
+        if syn_dir.exists():
+            shutil.rmtree(syn_dir, ignore_errors=True)
+        try:
+            prob_a = syn_dir / "A-float"
+            (prob_a / "data" / "sample").mkdir(parents=True, exist_ok=True)
+            (prob_a / "domjudge-problem.ini").write_text("probid = A\nname = Float Precision\ntimelimit = 5\n", encoding="utf-8")
+            (prob_a / "problem.yaml").write_text("validator_flags: float_tolerance 1e-6\nlimits:\n  memory: 512\n", encoding="utf-8")
+            (prob_a / "data" / "sample" / "1.in").write_text("1 2\n", encoding="utf-8")
+            (prob_a / "data" / "sample" / "1.ans").write_text("1 2\n3.14159265\n", encoding="utf-8")
+            parse_contest_dir(syn_dir, TEMPLATES_DIR, contest_id=syn_cid, contest_title="Step 3 Verify")
+
+            sc_put, _ = _request_json(
+                base_url,
+                f"/api/problems/{syn_cid}/A-float/code",
+                method="PUT",
+                payload={"lang": "python", "code": 'print("1\\n2\\n3.141592")\n'},
+                headers=headers,
+            )
+            assert sc_put == 200
+
+            _, sum_auto = _run_sse({"contest_id": syn_cid, "problem_id": "A-float", "lang": "python", "suite": "sample", "compare_mode": "auto"})
+            assert sum_auto.get("overall_verdict") == "AC", f"Expected float auto AC, got {sum_auto}"
+
+            _, sum_exact = _run_sse({"contest_id": syn_cid, "problem_id": "A-float", "lang": "python", "suite": "sample", "compare_mode": "exact"})
+            assert sum_exact.get("overall_verdict") == "WA", f"Expected exact mode WA, got {sum_exact}"
+
+            _request_json(
+                base_url,
+                f"/api/problems/{syn_cid}/A-float/code",
+                method="PUT",
+                payload={"lang": "python", "code": 'print("1\\n2\\n3.14159265")\n'},
+                headers=headers,
+            )
+            _, sum_tok_ac = _run_sse({"contest_id": syn_cid, "problem_id": "A-float", "lang": "python", "suite": "sample", "compare_mode": "tokens"})
+            assert sum_tok_ac.get("overall_verdict") == "AC", f"Expected whitespace-insensitive tokens AC, got {sum_tok_ac}"
+
+            # Standard custom checker test (exit 0 = AC, non-zero = WA)
+            std_checker = (
+                "import sys\n"
+                "from pathlib import Path\n"
+                "exp = Path(sys.argv[2]).read_text().split()\n"
+                "act = Path(sys.argv[3]).read_text().split()\n"
+                "if len(exp) == len(act) and abs(float(exp[-1]) - float(act[-1])) < 0.05:\n"
+                "    sys.exit(0)\n"
+                "sys.stderr.write('too far')\n"
+                "sys.exit(1)\n"
+            )
+            chk_sc, chk_res = _request_json(
+                base_url,
+                f"/api/problems/{syn_cid}/A-float/checker",
+                method="PUT",
+                payload={"lang": "python", "convention": "standard", "enabled": True, "code": std_checker},
+                headers=headers,
+            )
+            assert chk_sc == 200 and chk_res.get("enabled") is True
+            _request_json(
+                base_url,
+                f"/api/problems/{syn_cid}/A-float/code",
+                method="PUT",
+                payload={"lang": "python", "code": 'print("1 2 3.12")\n'},
+                headers=headers,
+            )
+            _, sum_chk_ac = _run_sse({"contest_id": syn_cid, "problem_id": "A-float", "lang": "python", "suite": "sample", "compare_mode": "custom"})
+            assert sum_chk_ac.get("overall_verdict") == "AC", f"Expected custom checker AC, got {sum_chk_ac}"
+
+            _request_json(
+                base_url,
+                f"/api/problems/{syn_cid}/A-float/code",
+                method="PUT",
+                payload={"lang": "python", "code": 'print("1 2 9.99")\n'},
+                headers=headers,
+            )
+            _, sum_chk_wa = _run_sse({"contest_id": syn_cid, "problem_id": "A-float", "lang": "python", "suite": "sample", "compare_mode": "custom"})
+            assert sum_chk_wa.get("overall_verdict") == "WA", f"Expected custom checker WA, got {sum_chk_wa}"
+
+            # DOMjudge convention checker test (stdin=actual, exit 42=AC, 43=WA)
+            dom_checker = (
+                "import sys\n"
+                "toks = sys.stdin.read().split()\n"
+                "sys.exit(42 if toks == ['42'] else 43)\n"
+            )
+            dom_sc, dom_res = _request_json(
+                base_url,
+                f"/api/problems/{syn_cid}/A-float/checker",
+                method="PUT",
+                payload={"lang": "python", "convention": "domjudge", "enabled": True, "code": dom_checker},
+                headers=headers,
+            )
+            assert dom_sc == 200 and dom_res.get("convention") == "domjudge"
+            _request_json(
+                base_url,
+                f"/api/problems/{syn_cid}/A-float/code",
+                method="PUT",
+                payload={"lang": "python", "code": 'print(42)\n'},
+                headers=headers,
+            )
+            _, sum_dom_ac = _run_sse({"contest_id": syn_cid, "problem_id": "A-float", "lang": "python", "suite": "sample", "compare_mode": "custom"})
+            assert sum_dom_ac.get("overall_verdict") == "AC", f"Expected DOMjudge checker AC, got {sum_dom_ac}"
+
+            # UserState SM-2 review queue persistence round-trip
+            rev_payload = {
+                "reviews": {
+                    f"{syn_cid}::A-float": {
+                        "key": f"{syn_cid}::A-float",
+                        "contest_id": syn_cid,
+                        "problem_id": "A-float",
+                        "repetitions": 2,
+                        "interval_days": 6,
+                        "ease_factor": 2.5,
+                        "due_at": int(time.time() * 1000) + 518400000,
+                        "note": "Remember epsilon tolerance",
+                    }
+                }
+            }
+            st_put_sc, st_put_res = _request_json(base_url, "/api/user/state", method="PUT", payload=rev_payload, headers=headers)
+            assert st_put_sc == 200 and f"{syn_cid}::A-float" in (st_put_res.get("reviews") or {})
+            st_get_sc, st_get_res = _request_json(base_url, "/api/user/state", method="GET", headers=headers)
+            assert st_get_sc == 200 and (st_get_res.get("reviews") or {}).get(f"{syn_cid}::A-float", {}).get("interval_days") == 6
+            print("Verified Step 3 float/token comparator, custom checkers (Standard + DOMjudge), and SM-2 state persistence!")
+        finally:
+            if syn_dir.exists():
+                shutil.rmtree(syn_dir, ignore_errors=True)
+
+        # Verify Step 4: Cross-platform POSIX launchers, toolchain resolution, desktop wrapper & release bundler
+        repo_root = APP_ROOT.parent
+        for sh_path in (repo_root / "run.sh", APP_ROOT / "run.sh"):
+            assert sh_path.exists(), f"Missing launcher {sh_path}"
+            sh_bytes = sh_path.read_bytes()
+            assert b"\r" not in sh_bytes, f"Launcher {sh_path} must use LF line endings only"
+            assert sh_bytes.startswith(b"#!/usr/bin/env bash\n")
+
+        py_cmd = _resolve_python_command("python")
+        assert py_cmd, "Expected resolved Python command"
+        tc_report = check_toolchains()
+        assert tc_report.get("python", {}).get("available") is True, f"Python toolchain unavailable: {tc_report}"
+
+        busy_fallback = launch_desktop.select_listen_port(preferred_port=port)
+        assert busy_fallback != port and busy_fallback > 0, "Expected fallback free port when active port is busy"
+
+        desktop_proc = subprocess.Popen(
+            [sys.executable, str(APP_ROOT / "launch_desktop.py"), "--headless", "--port", "0"],
+            cwd=str(APP_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready_url = ""
+            deadline = time.monotonic() + 25.0
+            while time.monotonic() < deadline:
+                if desktop_proc.poll() is not None:
+                    break
+                line = desktop_proc.stdout.readline() if desktop_proc.stdout else ""
+                if line.startswith("READY "):
+                    ready_url = line.split()[1].strip()
+                    break
+                if not line:
+                    time.sleep(0.1)
+            if not ready_url:
+                err_out = desktop_proc.stderr.read() if desktop_proc.stderr else ""
+                raise AssertionError(f"launch_desktop.py --headless failed to emit READY (rc={desktop_proc.poll()}): {err_out}")
+            sc_d, _, body_d = _get(ready_url, "/api/system/status")
+            assert sc_d == 200 and "workspace_root" in body_d.decode("utf-8", errors="replace")
+        finally:
+            kill_process_tree(desktop_proc.pid)
+            try:
+                desktop_proc.wait(timeout=3)
+            except Exception:
+                desktop_proc.kill()
+
+        with tempfile.TemporaryDirectory(prefix="step4_rel_tmp_") as rel_tmp:
+            rel_res = build_release(output_dir=Path(rel_tmp), version="test", fmt="zip", dry_run=False)
+            assert rel_res["files_count"] >= 50
+            zip_out = Path(rel_res["artifacts"][0])
+            assert zip_out.exists()
+            with zipfile.ZipFile(zip_out, "r") as zf:
+                names = zf.namelist()
+                assert any(n.endswith("/run.sh") for n in names), "Portable bundle missing run.sh"
+                assert any(n.endswith("/local-cp-judge/run.sh") for n in names), "Portable bundle missing nested run.sh"
+                assert any(n.endswith("/local-cp-judge/launch_desktop.py") for n in names), "Portable bundle missing launch_desktop.py"
+                assert any(n.endswith("/local-cp-judge/static/vendor/monaco/vs/loader.js") for n in names), "Missing offline Monaco"
+                sh_info = next(z for z in zf.infolist() if z.filename.endswith("/run.sh"))
+                assert ((sh_info.external_attr >> 16) & 0o111) == 0o111, "run.sh missing executable permission bit in zip"
+                for forbidden in (".venv/", ".local_auth/", "user_workspaces/", "linked_practice_folders.json", ".auth.db"):
+                    assert not any(forbidden in n for n in names), f"Portable bundle leaked excluded path {forbidden}"
+        print("Verified Step 4 run.sh (LF), desktop wrapper (--headless), and portable offline release builder!")
+
         print("ALL ENDPOINTS RETURNED 200 OK CLEANLY!")
         return 0
     finally:

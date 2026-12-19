@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Local CP Judge</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect x='2' y='2' width='20' height='20' rx='6' fill='%231A1A1A' stroke='%23FFA116' stroke-width='1.6'/%3E%3Cpath d='M9.5 8.5L6.5 12L9.5 15.5' stroke='%23FFA116' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M14.5 8.5L17.5 12L14.5 15.5' stroke='%23FAFAFA' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="preload" href="/static/vendor/fonts/inter-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/static/vendor/fonts/jetbrains-mono-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/static/vendor/fonts/fonts.css" integrity="sha384-NGkqi99RUECb3H4FOZK9iVSyQNlp10Uv08CFShoTtIbjU231gMW89W4fD+9pT9Ln">
   <link rel="stylesheet" href="/static/styles.css">
-  <!-- Lucide Icons -->
-  <script src="https://unpkg.com/lucide@latest"></script>
-  <!-- Monaco Editor Loader -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs/loader.min.js"></script>
+  <!-- Self-Hosted Lucide Icons (v1.94.0 + SRI) -->
+  <script src="/static/vendor/lucide/lucide.min.js" integrity="sha384-79V7K2ABx1XIcmhJL1nqxIhJIS15boHtocvm5iUGC1xZ+f/rBP81SSy2YJm/k6OG"></script>
+  <!-- Self-Hosted Monaco Editor AMD Loader (v0.45.0 + SRI) -->
+  <script src="/static/vendor/monaco/vs/loader.js" integrity="sha384-SF/kPhqG3NMxqsYAbQqHkdF53WQx8yTkY0Ys+M+ayeC20QNujPyyxIuUEdEf0eG/"></script>
   <script>
     (function () {
       try {
@@ -85,7 +85,7 @@
             </div>
             <div class="auth-field">
               <label for="auth-password">Password</label>
-              <input type="password" id="auth-password" placeholder="At least 4 characters" autocomplete="current-password" required>
+              <input type="password" id="auth-password" placeholder="At least 8 characters" autocomplete="current-password" minlength="8" required>
             </div>
 
             <label id="auth-migrate-wrap" class="auth-migrate-check" style="display: none;">
@@ -107,7 +107,7 @@
             <i data-lucide="compass"></i>
             <span>Continue as Guest</span>
           </button>
-          <p class="auth-footnote">All accounts &amp; workspaces are stored locally inside <code>user_workspaces/.auth.db</code> — zero internet required.</p>
+          <p class="auth-footnote">All accounts &amp; preferences are stored locally inside <code>.local_auth/.auth.db</code> — zero internet required.</p>
         </div>
       </div>
     </div>
@@ -232,7 +232,7 @@
         <i data-lucide="workflow"></i>
       </button>
 
-      <button id="btn-practice-folders" class="btn-icon btn-toolchain" title="Linked CP Practice Folders (E:\CP Practice)">
+      <button type="button" id="btn-practice-folders" class="btn-icon btn-toolchain" title="Linked CP Practice Folders &amp; Onboarding Setup" aria-label="Linked CP Practice Folders &amp; Onboarding Setup">
         <i data-lucide="folder-git-2"></i>
       </button>
 
@@ -352,7 +352,7 @@
           </button>
         </div>
         <div class="pdf-container">
-          <iframe id="pdf-viewer" src="about:blank" title="Problem Statement Viewer"></iframe>
+          <iframe id="pdf-viewer" src="about:blank" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox" title="Problem Statement Viewer"></iframe>
           <div id="pdf-fallback" class="empty-state" style="display: none;">
             <i data-lucide="file-text" class="empty-icon"></i>
             <p>No problem statement available for this problem.</p>
@@ -692,8 +692,8 @@
             </button>
           </div>
           <div class="console-header-actions">
-            <button id="btn-minimize-console" class="btn-icon btn-tiny" title="Collapse Test Runner">
-              <i data-lucide="chevron-down"></i>
+            <button type="button" id="btn-minimize-console" class="btn-icon btn-tiny" title="Collapse Test Runner" aria-label="Collapse Test Runner">
+              <i data-lucide="chevron-down" aria-hidden="true"></i>
             </button>
           </div>
         </div>
@@ -728,6 +728,15 @@
                 <div class="verdict-banner-text-box">
                   <div id="lc-banner-title" class="verdict-banner-title">Problem Solved!</div>
                   <div id="lc-banner-subtitle" class="verdict-banner-subtitle">All testcases passed without discrepancies.</div>
+                </div>
+                <div id="lc-banner-review-strip" class="lc-banner-review-strip" style="display: none;">
+                  <span id="lc-banner-review-label" class="review-strip-label">Next Review:</span>
+                  <div class="review-strip-btns" role="group" aria-label="Spaced repetition confidence rating">
+                    <button type="button" class="review-rate-pill rate-again" data-review-quality="1" title="Reset interval to 1 day (Again)">Again</button>
+                    <button type="button" class="review-rate-pill rate-hard" data-review-quality="3" title="Shorter review interval (Hard)">Hard</button>
+                    <button type="button" class="review-rate-pill rate-good" data-review-quality="4" title="Standard SM-2 interval (Good)">Good</button>
+                    <button type="button" class="review-rate-pill rate-easy" data-review-quality="5" title="Longer interval (Easy)">Easy</button>
+                  </div>
                 </div>
                 <button type="button" id="btn-banner-checklist" class="btn btn-xs btn-banner-checklist" style="display: none;" title="Open Persistent Contest Checklist">
                   <i data-lucide="check-square"></i>
@@ -1078,6 +1087,22 @@
               <span class="switch-track"><span class="switch-thumb"></span></span>
               <span class="switch-label">Fail Fast</span>
             </label>
+            <div class="console-judge-controls" role="toolbar" aria-label="Output comparison settings">
+              <label for="compare-mode-select" class="sr-only">Compare mode</label>
+              <select id="compare-mode-select" class="compare-mode-select" title="Output comparison mode">
+                <option value="auto">Compare: Auto</option>
+                <option value="exact">Exact</option>
+                <option value="tokens">Ignore Spaces</option>
+                <option value="float_1e6">Float 1e-6</option>
+                <option value="float_1e9">Float 1e-9</option>
+                <option value="custom">Custom Checker</option>
+              </select>
+              <button type="button" id="btn-open-checker" class="btn-checker-trigger" title="Configure custom special judge / checker">
+                <i data-lucide="scale" aria-hidden="true"></i>
+                <span>Checker</span>
+                <span id="checker-active-dot" class="checker-active-dot" style="display: none;" aria-hidden="true"></span>
+              </button>
+            </div>
           </div>
           <div class="bottom-bar-right">
             <button id="btn-run-custom-tests" class="btn btn-outline-subtle" title="Run Saved Custom Tests (suite='custom')">
@@ -1273,10 +1298,13 @@
             </div>
           </div>
           <div class="checklist-filter-row">
-            <div class="checklist-filter-pills" role="tablist">
-              <button type="button" class="checklist-filter-btn active" data-checklist-filter="all">All</button>
-              <button type="button" class="checklist-filter-btn" data-checklist-filter="contests">Contests</button>
-              <button type="button" class="checklist-filter-btn" data-checklist-filter="practice">Practice Sheets</button>
+            <div class="checklist-filter-pills" role="tablist" aria-label="Checklist and review queue views">
+              <button type="button" class="checklist-filter-btn active" data-checklist-filter="all" role="tab" aria-selected="true">All</button>
+              <button type="button" class="checklist-filter-btn" data-checklist-filter="contests" role="tab" aria-selected="false">Contests</button>
+              <button type="button" class="checklist-filter-btn" data-checklist-filter="practice" role="tab" aria-selected="false">Practice Sheets</button>
+              <button type="button" class="checklist-filter-btn" data-checklist-filter="reviews" role="tab" aria-selected="false">
+                Review Queue <span id="review-due-count-badge" class="review-due-pill" style="display: none;">0</span>
+              </button>
             </div>
             <input type="text" id="checklist-search-input" class="checklist-search-input" placeholder="Search sheet or problem..." autocomplete="off">
           </div>
@@ -1299,27 +1327,53 @@
     </div>
   </div>
 
-  <!-- Linked CP Practice Folders Modal -->
-  <div id="practice-folders-modal" class="modal-backdrop" style="display: none;">
+  <!-- Linked CP Practice Folders & Onboarding Modal -->
+  <div id="practice-folders-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="practice-modal-title" style="display: none;">
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
         <div class="modal-title">
-          <i data-lucide="folder-git-2"></i>
-          <span>Linked CP Practice Folders (Read-Only / Copy-on-Edit)</span>
+          <i data-lucide="folder-git-2" aria-hidden="true"></i>
+          <span id="practice-modal-title">Linked CP Practice Folders (Read-Only / Copy-on-Edit)</span>
         </div>
-        <button id="btn-close-practice-modal" class="btn-icon" title="Close">
-          <i data-lucide="x"></i>
+        <button type="button" id="btn-close-practice-modal" class="btn-icon" title="Close" aria-label="Close linked practice folders dialog">
+          <i data-lucide="x" aria-hidden="true"></i>
         </button>
       </div>
       <div class="modal-body modal-body-tall">
-        <p class="practice-modal-intro">
-          Link any local CP practice directory (e.g. <code>E:\CP Practice</code>). Subfolders like <code>TLE-800</code>, <code>TLE-900</code>, <code>CSES/Graph</code>, and <code>Binary-Search</code> automatically appear as selectable sheets with their <code>.cph</code> sample tests. Edits are saved safely in <code>user_workspaces</code> so your original files remain untouched.
+        <section id="practice-onboarding-card" class="practice-onboarding-card" aria-label="First-run setup guide" style="display: none;">
+          <div class="onboarding-card-head">
+            <div class="onboarding-card-title-row">
+              <i data-lucide="compass" aria-hidden="true"></i>
+              <strong>First-Run Setup Checklist</strong>
+            </div>
+            <button type="button" id="btn-dismiss-onboarding" class="btn btn-xs btn-outline-subtle">Hide Guide</button>
+          </div>
+          <ol class="onboarding-steps">
+            <li>
+              <span class="onboarding-step-label">Compilers:</span>
+              <span id="onboarding-toolchains-summary" class="onboarding-step-value">Checking local toolchains...</span>
+              <button type="button" id="btn-onboarding-check-toolchains" class="btn btn-xs btn-outline-subtle">Inspect</button>
+            </li>
+            <li>
+              <span class="onboarding-step-label">Bundled Contests:</span>
+              <span class="onboarding-step-value">Preloaded DOMjudge archives &amp; Mock Quiz are ready offline.</span>
+            </li>
+            <li>
+              <span class="onboarding-step-label">Optional Practice Sync:</span>
+              <span class="onboarding-step-value">Paste your own local CP folder below to practice sheets with <code>.cph</code> test cases.</span>
+            </li>
+          </ol>
+        </section>
+
+        <p id="practice-folder-hint" class="practice-modal-intro">
+          Link any local CP practice directory (for example <code>C:\Users\you\CP-Practice</code> or <code>~/cp-practice</code>). Subfolders like <code>TLE-800</code>, <code>TLE-900</code>, <code>CSES/Graph</code>, and <code>Binary-Search</code> automatically appear as selectable sheets with their <code>.cph</code> sample tests. Edits are saved safely in <code>user_workspaces</code> so your original files remain untouched.
         </p>
 
         <div class="practice-link-form">
-          <input type="text" id="practice-folder-input" class="practice-folder-input" placeholder="Enter local folder path (e.g. E:\CP Practice)" value="E:\CP Practice">
+          <label for="practice-folder-input" class="sr-only">Local CP practice folder path</label>
+          <input type="text" id="practice-folder-input" class="practice-folder-input" placeholder="e.g. C:\Users\you\CP-Practice or ~/cp-practice" value="" aria-describedby="practice-folder-hint">
           <button type="button" id="btn-link-practice-folder" class="btn btn-judge-all">
-            <i data-lucide="folder-plus"></i>
+            <i data-lucide="folder-plus" aria-hidden="true"></i>
             <span>Link Folder</span>
           </button>
         </div>
@@ -1328,12 +1382,12 @@
           <label for="cf-handle-input" class="cf-handle-label">Codeforces Handle (Verdict Auto-Sync):</label>
           <input type="text" id="cf-handle-input" class="practice-folder-input" placeholder="e.g. tourist or your_handle">
           <button type="button" id="btn-sync-cf-verdicts" class="btn btn-outline-subtle" title="Fetch accepted Codeforces submissions and mark checklist AC automatically">
-            <i data-lucide="check-circle-2"></i>
+            <i data-lucide="check-circle-2" aria-hidden="true"></i>
             <span>Sync CF Verdicts</span>
           </button>
         </div>
 
-        <div id="practice-modal-status" class="practice-modal-status" style="display: none;"></div>
+        <div id="practice-modal-status" class="practice-modal-status" role="status" aria-live="polite" style="display: none;"></div>
         <div id="practice-folders-list" class="practice-folders-list"></div>
       </div>
       <div class="modal-footer checklist-modal-footer">
@@ -1500,6 +1554,77 @@
           <i data-lucide="log-out"></i>
           <span>Sign Out</span>
         </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Isolated Custom Special Judge / Checker Modal -->
+  <div id="checker-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="checker-modal-title" style="display: none;">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div class="modal-title">
+          <i data-lucide="scale" aria-hidden="true"></i>
+          <span id="checker-modal-title">Custom Special Judge / Output Checker</span>
+        </div>
+        <button type="button" id="btn-close-checker-modal" class="btn-icon" title="Close" aria-label="Close custom checker dialog">
+          <i data-lucide="x" aria-hidden="true"></i>
+        </button>
+      </div>
+      <div class="modal-body modal-body-tall">
+        <div class="checker-toolbar">
+          <div class="checker-field">
+            <label for="checker-lang-select">Language</label>
+            <select id="checker-lang-select" class="checker-select">
+              <option value="python">Python 3</option>
+              <option value="cpp">C++20</option>
+              <option value="java">Java</option>
+            </select>
+          </div>
+          <div class="checker-field">
+            <label for="checker-convention-select">Judge Protocol</label>
+            <select id="checker-convention-select" class="checker-select">
+              <option value="standard">Standard (argv: in ans out, exit 0=AC)</option>
+              <option value="domjudge">DOMjudge (argv: in ans feedback_dir, stdin=out, exit 42=AC / 43=WA)</option>
+            </select>
+          </div>
+          <div class="checker-toolbar-actions">
+            <button type="button" id="btn-insert-checker-starter" class="btn btn-xs btn-outline-subtle">Insert Starter</button>
+          </div>
+        </div>
+
+        <div id="checker-bundled-bar" class="checker-bundled-bar" style="display: none;">
+          <div class="checker-bundled-header">
+            <span class="checker-bundled-badge">Archive Validator Preview (Read-Only)</span>
+            <span class="checker-bundled-note">Bundled scripts never execute automatically until you review and copy/save them below.</span>
+          </div>
+          <div class="checker-bundled-controls">
+            <label for="checker-bundled-select" class="sr-only">Bundled archive validator file</label>
+            <select id="checker-bundled-select" class="checker-select"></select>
+            <button type="button" id="btn-load-bundled-checker" class="btn btn-xs btn-outline-subtle">Copy Into Editor</button>
+          </div>
+        </div>
+
+        <label class="checker-enable-row" for="checker-enabled-toggle">
+          <input type="checkbox" id="checker-enabled-toggle">
+          <span>Enable this custom checker automatically in <strong>Compare: Auto</strong> mode</span>
+        </label>
+
+        <div class="checker-editor-wrap">
+          <label for="checker-code-editor" class="checker-editor-label">Checker Source Code</label>
+          <textarea id="checker-code-editor" class="checker-code-editor" rows="12" spellcheck="false" placeholder="# Write your custom output validator here, or click 'Insert Starter'..."></textarea>
+        </div>
+
+        <div id="checker-modal-status" class="checker-modal-status" role="status" aria-live="polite"></div>
+      </div>
+      <div class="modal-footer checklist-modal-footer">
+        <span class="checklist-persist-note">
+          <i data-lucide="shield-check" aria-hidden="true"></i>
+          <span>Runs isolated per test case (5s / 512 MB cap) inside your user workspace</span>
+        </span>
+        <div class="practice-footer-actions">
+          <button type="button" id="btn-close-checker-cancel" class="btn btn-outline-subtle">Cancel</button>
+          <button type="button" id="btn-save-checker" class="btn btn-judge-all">Save Checker</button>
+        </div>
       </div>
     </div>
   </div>

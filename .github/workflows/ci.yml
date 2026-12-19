@@ -1,0 +1,92 @@
+name: Local CP Judge CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: local-cp-judge/requirements.lock
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Ensure g++ toolchain (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++
+
+      - name: Ensure g++ toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command g++ -ErrorAction SilentlyContinue)) {
+            choco install -y mingw
+            Add-Content -Path $env:GITHUB_PATH -Value "C:\ProgramData\chocolatey\bin"
+            Add-Content -Path $env:GITHUB_PATH -Value "C:\tools\mingw64\bin"
+            $env:Path += ";C:\ProgramData\chocolatey\bin;C:\tools\mingw64\bin"
+          }
+          g++ --version
+
+      - name: Install locked Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r local-cp-judge/requirements.lock
+          python -m pip check
+
+      - name: Validate frontend JS syntax
+        run: node --check local-cp-judge/static/app.js
+
+      - name: Validate POSIX launcher syntax (Linux)
+        if: runner.os == 'Linux'
+        run: bash -n run.sh local-cp-judge/run.sh
+
+      - name: Verify offline vendored assets manifest
+        run: python local-cp-judge/scripts/sync_vendor_assets.py --verify
+
+      - name: Bootstrap contest archives
+        run: python bootstrap_contests.py
+
+      - name: Run OWASP Top 10 security test suite
+        working-directory: local-cp-judge
+        run: python test_security_owasp.py
+
+      - name: Run full API regression & synthetic practice tests
+        working-directory: local-cp-judge
+        run: python test_api.py
+
+      - name: Upload audit logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-audit-logs-${{ matrix.os }}
+          path: local-cp-judge/.local_auth/security_audit.log
+          if-no-files-found: ignore

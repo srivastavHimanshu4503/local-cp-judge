@@ -6,6 +6,7 @@ import os
 import random
 import re
 import shutil
+import stat
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +15,12 @@ from typing import Optional
 import yaml
 
 from app.models import ContestMeta, ProblemMeta, TestCaseInfo
+
+SAFE_IDENTIFIER_RE = re.compile(r"^[a-zA-Z0-9_\-\.]{1,128}$")
+MAX_ZIP_ENTRIES = 5000
+MAX_ZIP_MEMBER_BYTES = 50 * 1024 * 1024  # 50 MB per extracted file
+MAX_ZIP_TOTAL_BYTES = 250 * 1024 * 1024  # 250 MB total uncompressed archive budget
+_MAX_ZIP_RATIO = 200
 
 
 def is_ignored_path(p: Path | str) -> bool:
@@ -371,6 +378,10 @@ def parse_single_problem(problem_dir: Path, templates_dir: Path) -> ProblemMeta:
     time_limit_sec = 2.0
     color = "#2c4a7a"
     memory_limit_mb = 1024
+    validation_mode = "default"
+    float_abs_tol: Optional[float] = None
+    float_rel_tol: Optional[float] = None
+    case_sensitive = True
 
     # 1. Parse domjudge-problem.ini (prepend synthetic [problem] section header)
     ini_path = problem_dir / "domjudge-problem.ini"
@@ -410,8 +421,51 @@ def parse_single_problem(problem_dir: Path, templates_dir: Path) -> ProblemMeta:
                             memory_limit_mb = int(limits["memory"])
                         except (ValueError, TypeError):
                             memory_limit_mb = 1024
+
+                    raw_flags = ydata.get("validator_flags")
+                    if isinstance(raw_flags, list):
+                        flag_tokens = [str(x).strip() for x in raw_flags if str(x).strip()]
+                    elif isinstance(raw_flags, str):
+                        flag_tokens = raw_flags.strip().split()
+                    else:
+                        flag_tokens = []
+
+                    idx = 0
+                    while idx < len(flag_tokens):
+                        tok = flag_tokens[idx].lower()
+                        if tok == "case_insensitive":
+                            case_sensitive = False
+                        elif tok in ("float_tolerance", "float_absolute_tolerance", "float_relative_tolerance") and idx + 1 < len(flag_tokens):
+                            try:
+                                tol_val = float(flag_tokens[idx + 1])
+                                if tol_val >= 0.0:
+                                    if tok == "float_tolerance":
+                                        float_abs_tol = tol_val
+                                        float_rel_tol = tol_val
+                                    elif tok == "float_absolute_tolerance":
+                                        float_abs_tol = tol_val
+                                    else:
+                                        float_rel_tol = tol_val
+                                    validation_mode = "float"
+                            except ValueError:
+                                pass
+                            idx += 1
+                        idx += 1
         except Exception:
             pass
+
+    bundled_validator_files: list[str] = []
+    validators_dir = problem_dir / "output_validators"
+    if validators_dir.exists() and validators_dir.is_dir() and not validators_dir.is_symlink():
+        val_root = validators_dir.resolve()
+        for f in sorted(validators_dir.rglob("*")):
+            if not f.is_file() or f.is_symlink() or is_ignored_path(f):
+                continue
+            resolved_f = f.resolve()
+            if not resolved_f.is_relative_to(val_root):
+                continue
+            if f.suffix.lower() in (".py", ".cpp", ".cc", ".cxx", ".java"):
+                bundled_validator_files.append(f.relative_to(validators_dir).as_posix())
 
     # Fallbacks if short_name or name missing
     if not short_name:
@@ -478,6 +532,12 @@ def parse_single_problem(problem_dir: Path, templates_dir: Path) -> ProblemMeta:
         workspace_dir=str(workspace_dir.resolve()),
         files=files_dict,
         reference_submissions=reference_submissions,
+        validation_mode=validation_mode,
+        float_abs_tol=float_abs_tol,
+        float_rel_tol=float_rel_tol,
+        case_sensitive=case_sensitive,
+        has_bundled_validator=bool(bundled_validator_files),
+        bundled_validator_files=bundled_validator_files,
     )
 
 
@@ -540,54 +600,124 @@ def parse_contest_dir(
     return contest
 
 
+def _safe_extract_zip(
+    zip_path: Path,
+    dest_dir: Path,
+    *,
+    max_entries: int = MAX_ZIP_ENTRIES,
+    max_member_bytes: int = MAX_ZIP_MEMBER_BYTES,
+    max_total_bytes: int = MAX_ZIP_TOTAL_BYTES,
+) -> None:
+    """
+    Safely extracts a contest archive into dest_dir while rejecting macOS junk, symlinks,
+    path traversal entries, and zip bombs (both header-declared and stream-enforced).
+    """
+    dest_root = dest_dir.resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    entry_count = 0
+    total_written = 0
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            norm_name = member.filename.replace("\\", "/")
+            raw_parts = [p for p in norm_name.split("/") if p]
+            if not raw_parts:
+                continue
+            if any(p == "__MACOSX" for p in raw_parts):
+                continue
+            if any(p.startswith("._") or p == ".DS_Store" for p in raw_parts):
+                continue
+
+            if norm_name.startswith("/") or any(":" in p or p in (".", "..") for p in raw_parts):
+                raise ValueError(f"Illegal path traversal entry in zip archive: '{member.filename}'")
+
+            unix_mode = member.external_attr >> 16
+            if stat.S_ISLNK(unix_mode):
+                raise ValueError(f"Symbolic links are not permitted inside zip archives: '{member.filename}'")
+
+            entry_count += 1
+            if entry_count > max_entries:
+                raise ValueError(f"Zip archive exceeds maximum entry count ({max_entries}).")
+
+            if member.file_size > max_member_bytes:
+                raise ValueError(f"Archive entry '{member.filename}' exceeds {max_member_bytes // (1024 * 1024)} MB limit.")
+            if member.compress_size > 0 and member.file_size > 10 * 1024 * 1024 and (member.file_size / member.compress_size) > _MAX_ZIP_RATIO:
+                raise ValueError(f"Suspicious compression ratio in archive entry '{member.filename}'.")
+
+            target_path = (dest_root / Path(*raw_parts)).resolve()
+            if not target_path.is_relative_to(dest_root):
+                raise ValueError(f"Zip entry escapes destination directory: '{member.filename}'")
+
+            if member.is_dir():
+                target_path.mkdir(parents=True, exist_ok=True)
+                continue
+
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            member_written = 0
+            with zf.open(member, "r") as src, open(target_path, "wb") as dst:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    member_written += len(chunk)
+                    total_written += len(chunk)
+                    if member_written > max_member_bytes:
+                        raise ValueError(f"Decompressed entry '{member.filename}' exceeded {max_member_bytes // (1024 * 1024)} MB limit.")
+                    if total_written > max_total_bytes:
+                        raise ValueError(f"Total uncompressed archive size exceeded {max_total_bytes // (1024 * 1024)} MB limit.")
+                    dst.write(chunk)
+
+
 def extract_and_parse_contest(
     zip_path: Path,
     workspaces_root: Path,
     templates_dir: Path,
+    *,
+    run_generators: bool = False,
 ) -> ContestMeta:
     """
     Extracts a DOMjudge / ICPC contest .zip archive, filters out __MACOSX and ._* files,
-    flattens single wrapper directories, parses all problem metadata, scaffolds workspaces,
-    and returns a ContestMeta object.
+    validates against zip bombs/traversal/symlinks, flattens wrapper directories,
+    parses all problem metadata, scaffolds workspaces, and returns a ContestMeta object.
+    Note: generator/gen.py is never auto-executed during untrusted uploads unless run_generators=True.
     """
     if not zip_path.exists():
         raise FileNotFoundError(f"Archive file not found: {zip_path}")
 
     contest_id = zip_path.stem
-    contest_dir = workspaces_root / contest_id
-    workspaces_root.mkdir(parents=True, exist_ok=True)
+    if not SAFE_IDENTIFIER_RE.match(contest_id) or ".." in contest_id:
+        raise ValueError(f"Invalid contest archive identifier: '{contest_id}'")
+
+    ws_resolved = workspaces_root.resolve()
+    ws_resolved.mkdir(parents=True, exist_ok=True)
+    contest_dir = (ws_resolved / contest_id).resolve()
+    if not contest_dir.is_relative_to(ws_resolved) or contest_dir == ws_resolved:
+        raise ValueError("Invalid contest extraction directory.")
     contest_dir.mkdir(parents=True, exist_ok=True)
 
-    with zipfile.ZipFile(zip_path, 'r') as zf:
-        for member in zf.infolist():
-            # Check normalized path components
-            norm_name = member.filename.replace("\\", "/")
-            parts = [p for p in norm_name.split("/") if p]
-            if any(p == "__MACOSX" for p in parts):
-                continue
-            if any(p.startswith("._") or p == ".DS_Store" for p in parts):
-                continue
-
-            zf.extract(member, contest_dir)
+    _safe_extract_zip(zip_path, contest_dir)
 
     # Automatically unwrap single top-level folder if present
     unwrap_single_folder(contest_dir)
 
-    # 1. Unpack nested zips if present (e.g. graph-contest-4)
+    # 1. Unpack nested zips if present (e.g. graph-contest-4), bounded to 1 nesting level
     for nz in list(contest_dir.glob("*.zip")):
+        if nz.is_symlink():
+            nz.unlink(missing_ok=True)
+            continue
         prob_name = nz.stem
-        target_prob_dir = contest_dir / prob_name
+        if not SAFE_IDENTIFIER_RE.match(prob_name) or ".." in prob_name:
+            nz.unlink(missing_ok=True)
+            continue
+        target_prob_dir = (contest_dir / prob_name).resolve()
+        if not target_prob_dir.is_relative_to(contest_dir.resolve()):
+            nz.unlink(missing_ok=True)
+            continue
         target_prob_dir.mkdir(parents=True, exist_ok=True)
         try:
-            with zipfile.ZipFile(nz, "r") as sub_zf:
-                for m in sub_zf.infolist():
-                    parts = m.filename.replace("\\", "/").split("/")
-                    if any(p == "__MACOSX" for p in parts) or any(p.startswith("._") for p in parts):
-                        continue
-                    sub_zf.extract(m, target_prob_dir)
+            _safe_extract_zip(nz, target_prob_dir)
+        finally:
             nz.unlink(missing_ok=True)
-        except Exception:
-            pass
 
     # 2. Copy jury solutions if jury-tools exists
     jury_tools = contest_dir / "jury-tools"
@@ -614,50 +744,51 @@ def extract_and_parse_contest(
         if tests_dir.exists() and not data_dir.exists():
             shutil.copytree(tests_dir, data_dir)
 
-    # 4. Materialize test cases using generator/gen.py if tests are missing
-    import subprocess
-    import sys
-    from app.runner import ensure_windows_python_shims
+    # 4. Materialize test cases using generator/gen.py only when explicitly trusted (bootstrap)
+    if run_generators:
+        import subprocess
+        import sys
+        from app.runner import ensure_windows_python_shims
 
-    for prob_dir in contest_dir.iterdir():
-        if not prob_dir.is_dir():
-            continue
-        gen_py = prob_dir / "generator" / "gen.py"
-        data_sample = prob_dir / "data" / "sample"
-        if gen_py.exists() and (not data_sample.exists() or len(list(data_sample.glob("*.in"))) == 0):
-            try:
-                subprocess.run([sys.executable, str(gen_py), str(prob_dir)], capture_output=True, timeout=60)
-                subs = list((prob_dir / "submissions" / "accepted").glob("*.py"))
-                if not subs:
-                    subs = list((prob_dir / "solutions" / "accepted").glob("*.py"))
-                if subs:
-                    # Prefer ref.py (or non-recursive reference if present)
-                    ref = next(
-                        (s for s in subs if s.name == "ref.py"),
-                        next((s for s in subs if "parent_walk" in s.name or "sort" in s.name), subs[0]),
-                    )
-                    shim_dir = prob_dir / "workspace" / ".build"
-                    shim_dir.mkdir(parents=True, exist_ok=True)
-                    ensure_windows_python_shims(shim_dir)
-                    env = os.environ.copy()
-                    existing_pp = env.get("PYTHONPATH", "")
-                    env["PYTHONPATH"] = f"{shim_dir.resolve()}{os.pathsep}{existing_pp}" if existing_pp else str(shim_dir.resolve())
-                    for suite in ("sample", "secret"):
-                        s_dir = prob_dir / "data" / suite
-                        if s_dir.exists():
-                            for inf in s_dir.glob("*.in"):
-                                ans_f = inf.with_suffix(".ans")
-                                if not ans_f.exists():
-                                    with open(inf, "rb") as fin, open(ans_f, "wb") as fout:
-                                        subprocess.run(
-                                            [sys.executable, str(ref)],
-                                            stdin=fin,
-                                            stdout=fout,
-                                            env=env,
-                                            timeout=30,
-                                        )
-            except Exception:
-                pass
+        for prob_dir in contest_dir.iterdir():
+            if not prob_dir.is_dir():
+                continue
+            gen_py = prob_dir / "generator" / "gen.py"
+            data_sample = prob_dir / "data" / "sample"
+            if gen_py.exists() and (not data_sample.exists() or len(list(data_sample.glob("*.in"))) == 0):
+                try:
+                    subprocess.run([sys.executable, str(gen_py), str(prob_dir)], capture_output=True, timeout=60)
+                    subs = list((prob_dir / "submissions" / "accepted").glob("*.py"))
+                    if not subs:
+                        subs = list((prob_dir / "solutions" / "accepted").glob("*.py"))
+                    if subs:
+                        # Prefer ref.py (or non-recursive reference if present)
+                        ref = next(
+                            (s for s in subs if s.name == "ref.py"),
+                            next((s for s in subs if "parent_walk" in s.name or "sort" in s.name), subs[0]),
+                        )
+                        shim_dir = prob_dir / "workspace" / ".build"
+                        shim_dir.mkdir(parents=True, exist_ok=True)
+                        ensure_windows_python_shims(shim_dir)
+                        env = os.environ.copy()
+                        existing_pp = env.get("PYTHONPATH", "")
+                        env["PYTHONPATH"] = f"{shim_dir.resolve()}{os.pathsep}{existing_pp}" if existing_pp else str(shim_dir.resolve())
+                        for suite in ("sample", "secret"):
+                            s_dir = prob_dir / "data" / suite
+                            if s_dir.exists():
+                                for inf in s_dir.glob("*.in"):
+                                    ans_f = inf.with_suffix(".ans")
+                                    if not ans_f.exists():
+                                        with open(inf, "rb") as fin, open(ans_f, "wb") as fout:
+                                            subprocess.run(
+                                                [sys.executable, str(ref)],
+                                                stdin=fin,
+                                                stdout=fout,
+                                                env=env,
+                                                timeout=30,
+                                            )
+                except Exception:
+                    pass
 
     # 5. Normalize statements to problem root
     for prob_dir in contest_dir.iterdir():
@@ -744,6 +875,16 @@ def _meta_needs_refresh(contest_dir: Path, meta: ContestMeta) -> bool:
             return True
         if has_pdf != p.has_pdf or (has_html and p.statement_type == "pdf"):
             return True
+        validators_dir = prob_dir / "output_validators"
+        if validators_dir.exists() and validators_dir.is_dir() and not p.has_bundled_validator:
+            has_real_val = any(
+                f.is_file()
+                and not is_ignored_path(f)
+                and f.suffix.lower() in (".py", ".cpp", ".cc", ".cxx", ".java")
+                for f in validators_dir.rglob("*")
+            )
+            if has_real_val:
+                return True
     return False
 
 
@@ -916,9 +1057,16 @@ def load_contest(contest_id: str, workspaces_root: Path) -> ContestMeta:
     """
     Loads and returns ContestMeta for a given contest_id from workspaces_root.
     Auto-refreshes stale metadata if statement detection or language maps changed.
-    Raises FileNotFoundError if contest_meta.json does not exist.
+    Raises FileNotFoundError if contest_meta.json does not exist or contest_id is invalid.
     """
-    contest_dir = workspaces_root / contest_id
+    if not contest_id or not SAFE_IDENTIFIER_RE.match(contest_id) or ".." in contest_id:
+        raise FileNotFoundError(f"Invalid contest identifier '{contest_id}'")
+
+    ws_resolved = workspaces_root.resolve()
+    contest_dir = (ws_resolved / contest_id).resolve()
+    if not contest_dir.is_relative_to(ws_resolved) or contest_dir == ws_resolved:
+        raise FileNotFoundError(f"Invalid contest path for '{contest_id}'")
+
     meta_path = contest_dir / "contest_meta.json"
     if not meta_path.exists():
         raise FileNotFoundError(f"Contest metadata not found for contest '{contest_id}' at {meta_path}")

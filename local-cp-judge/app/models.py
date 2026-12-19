@@ -84,7 +84,7 @@ class ProblemMeta(BaseModel):
     )
     practice_root: Optional[str] = Field(
         default=None,
-        description="Linked root practice directory path (e.g. 'E:\\\\CP Practice')"
+        description="Linked root practice directory path on disk"
     )
     source_file_map: dict[str, str] = Field(
         default_factory=dict,
@@ -114,6 +114,27 @@ class ProblemMeta(BaseModel):
     cf_index: Optional[str] = Field(default=None, description="Codeforces problem index, e.g. 'A'")
     cf_submit_url: Optional[str] = Field(default=None, description="Direct submission URL on external judge")
     has_cached_statement: bool = Field(default=False, description="True if full HTML statement is cached locally")
+    validation_mode: str = Field(
+        default="default",
+        description="Parsed validation mode: 'default', 'float', 'tokens', or 'custom'"
+    )
+    float_abs_tol: Optional[float] = Field(
+        default=None,
+        description="Absolute floating-point tolerance parsed from problem.yaml"
+    )
+    float_rel_tol: Optional[float] = Field(
+        default=None,
+        description="Relative floating-point tolerance parsed from problem.yaml"
+    )
+    case_sensitive: bool = Field(default=True, description="Whether comparison is case-sensitive")
+    has_bundled_validator: bool = Field(
+        default=False,
+        description="True if problem archive ships output_validators/ files"
+    )
+    bundled_validator_files: list[str] = Field(
+        default_factory=list,
+        description="Relative paths under output_validators/ (read-only preview until imported)"
+    )
 
 
 class ContestMeta(BaseModel):
@@ -202,6 +223,16 @@ class JudgeRunRequest(BaseModel):
         description="Optional relative path to reference submission to judge instead of user workspace code"
     )
     fail_fast: bool = Field(default=False, description="Stop immediately on the first failed test case")
+    compare_mode: Optional[str] = Field(
+        default=None,
+        description="Optional comparator override: 'auto', 'exact', 'tokens', 'float_1e6', 'float_1e9', 'custom'"
+    )
+    float_tolerance: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Optional explicit absolute/relative float tolerance"
+    )
 
 
 class CustomRunRequest(BaseModel):
@@ -347,6 +378,7 @@ class SystemStatus(BaseModel):
     )
     workspace_root: str = Field(default="", description="Absolute path to the active workspaces directory")
     os_name: str = Field(default="nt", description="Operating system identifier ('nt' for Windows)")
+    linked_practice_count: int = Field(default=0, description="Number of linked local CP practice folders")
 
 
 class AppConfig(BaseModel):
@@ -380,7 +412,7 @@ class LinkPracticeFolderRequest(BaseModel):
     """Request payload to link or unlink a local CP practice root directory."""
     model_config = ConfigDict(populate_by_name=True)
 
-    path: str = Field(description="Directory path on disk, e.g. 'E:\\\\CP Practice'")
+    path: str = Field(description="Local directory path on disk (e.g. '~/cp-practice' or 'C:\\\\Users\\\\you\\\\CP-Practice')")
 
 
 class ResetWorkspaceRequest(BaseModel):
@@ -510,11 +542,33 @@ class AuthStatusResponse(BaseModel):
     user_state: dict[str, Any] = Field(default_factory=dict)
 
 
+class CheckerConfigResponse(BaseModel):
+    """Per-problem isolated custom checker state & bundled validator previews."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    lang: str = Field(default="python")
+    code: str = Field(default="")
+    enabled: bool = Field(default=False)
+    convention: str = Field(default="standard", description="'standard' (exit 0=AC) or 'domjudge' (exit 42=AC,43=WA)")
+    bundled_files: list[dict[str, str]] = Field(default_factory=list)
+
+
+class CheckerUpdateRequest(BaseModel):
+    """Payload to save/enable an isolated user custom checker script."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    lang: str = Field(default="python")
+    code: str = Field(default="")
+    enabled: bool = Field(default=True)
+    convention: str = Field(default="standard")
+
+
 class UserStatePayload(BaseModel):
     theme: Optional[str] = None
     layout: Optional[dict[str, Any]] = None
     timers: Optional[dict[str, Any]] = None
     problem_statuses: Optional[dict[str, Any]] = None
     preferences: Optional[dict[str, Any]] = None
+    reviews: Optional[dict[str, Any]] = None
     cf_handle: Optional[str] = None
     updated_at: Optional[int] = None

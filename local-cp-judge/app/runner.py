@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Any, Optional
 
 import psutil
 
-from app.comparator import compare_outputs, read_file_preview
+from app.comparator import compare_outputs, compare_outputs_tokens, read_file_preview
 from app.models import (
     AppConfig,
     CompileResult,
@@ -21,6 +22,43 @@ from app.models import (
     TestCaseResult,
     Verdict,
 )
+
+
+MAX_CHILD_OUTPUT_BYTES = 32 * 1024 * 1024  # 32 MB stdout+stderr cap
+_SAFE_ENV_KEYS = (
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "OS",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "SystemDrive",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "LANG",
+    "LC_ALL",
+)
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
+def _build_sandboxed_env(build_dir: Path, *, include_pythonpath: bool = True) -> dict[str, str]:
+    """Builds a minimal environment without leaking host credentials or arbitrary env vars."""
+    env: dict[str, str] = {}
+    for key in _SAFE_ENV_KEYS:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    env["PYTHONUNBUFFERED"] = "1"
+    if include_pythonpath and os.name == "nt":
+        env["PYTHONPATH"] = str(build_dir.resolve())
+    return env
 
 
 def load_config(config_path: Optional[Path] = None) -> AppConfig:
@@ -49,10 +87,33 @@ def load_config(config_path: Optional[Path] = None) -> AppConfig:
     return AppConfig()
 
 
+def _resolve_python_command(configured_cmd: str) -> str:
+    """Resolves Python command across Windows, macOS, and Linux (falling back to python3 / sys.executable)."""
+    cmd = (configured_cmd or "python").strip()
+    if shutil.which(cmd):
+        return cmd
+    if cmd in ("python", "python3"):
+        if sys.executable and Path(sys.executable).exists():
+            return sys.executable
+        if shutil.which("python3"):
+            return "python3"
+    return cmd
+
+
+def _resolve_cpp_command(configured_cmd: str) -> str:
+    """Resolves C++ compiler across platforms (falling back to clang++ on macOS/POSIX if g++ is absent)."""
+    cmd = (configured_cmd or "g++").strip()
+    if shutil.which(cmd):
+        return cmd
+    if cmd == "g++" and shutil.which("clang++"):
+        return "clang++"
+    return cmd
+
+
 def check_toolchains(config: Optional[AppConfig | dict] = None) -> dict[str, dict[str, Any]]:
     """
-    Verifies availability of python, javac, and java via shutil.which and version checks.
-    Returns status map with paths and version strings.
+    Verifies availability of cpp, python, javac, and java across Windows, macOS, and Linux.
+    Returns status map with resolved paths and version strings.
     """
     if config is None:
         cfg = load_config()
@@ -62,22 +123,22 @@ def check_toolchains(config: Optional[AppConfig | dict] = None) -> dict[str, dic
         cfg = config
 
     tools = {
-        "cpp": (cfg.cpp_cmd, ["--version"]),
-        "python": (cfg.python_cmd, ["--version"]),
+        "cpp": (_resolve_cpp_command(cfg.cpp_cmd), ["--version"]),
+        "python": (_resolve_python_command(cfg.python_cmd), ["--version"]),
         "java": (cfg.javac_cmd, ["-version"]),
         "java_runtime": (cfg.java_cmd, ["-version"]),
     }
 
     report: dict[str, dict[str, Any]] = {}
     for key, (cmd, version_flag) in tools.items():
-        resolved_path = shutil.which(cmd)
+        resolved_path = shutil.which(cmd) or (str(Path(cmd).resolve()) if Path(cmd).exists() else None)
         available = resolved_path is not None
         version_str = ""
 
         if available:
             try:
                 res = subprocess.run(
-                    [cmd] + version_flag,
+                    [resolved_path] + version_flag,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -187,8 +248,9 @@ def compile_source(
     if lang_lower in ("cpp", "c++"):
         exe_name = "solution.exe" if os.name == "nt" else "solution"
         exe_path = build_dir / exe_name
+        cpp_cmd = _resolve_cpp_command(cfg.cpp_cmd)
         compile_cmd = [
-            cfg.cpp_cmd,
+            cpp_cmd,
             "-O2",
             cfg.cpp_std,
             "-pipe",
@@ -203,6 +265,7 @@ def compile_source(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=_build_sandboxed_env(build_dir, include_pythonpath=False),
                 timeout=30,
             )
             elapsed_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
@@ -235,7 +298,8 @@ def compile_source(
 
     elif lang_lower in ("python", "py"):
         # Syntax check using py_compile to catch CE before judging test cases
-        compile_cmd = [cfg.python_cmd, "-m", "py_compile", str(source_path.resolve())]
+        py_cmd = _resolve_python_command(cfg.python_cmd)
+        compile_cmd = [py_cmd, "-m", "py_compile", str(source_path.resolve())]
 
         try:
             res = subprocess.run(
@@ -244,6 +308,7 @@ def compile_source(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=_build_sandboxed_env(build_dir, include_pythonpath=False),
                 timeout=15,
             )
             elapsed_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
@@ -255,7 +320,7 @@ def compile_source(
                     compile_time_ms=elapsed_ms,
                 )
 
-            run_cmd = [cfg.python_cmd, "-u", str(source_path.resolve())]
+            run_cmd = [py_cmd, "-u", str(source_path.resolve())]
             return CompileResult(
                 success=True,
                 run_cmd=run_cmd,
@@ -279,13 +344,18 @@ def compile_source(
         # Extract public class name from Java source (default to Main)
         try:
             code_text = source_path.read_text(encoding="utf-8", errors="replace")
-            match = re.search(r'public\s+class\s+(\w+)', code_text)
+            match = re.search(r'public\s+class\s+([A-Za-z_][A-Za-z0-9_]*)', code_text)
             class_name = match.group(1) if match else "Main"
+            if class_name.upper() in _WINDOWS_RESERVED_NAMES:
+                class_name = "Main"
         except Exception:
             class_name = "Main"
 
-        target_java = build_dir / f"{class_name}.java"
-        if source_path.resolve() != target_java.resolve():
+        resolved_build = build_dir.resolve()
+        target_java = (resolved_build / f"{class_name}.java").resolve()
+        if not target_java.is_relative_to(resolved_build):
+            raise ValueError("Invalid Java class target path.")
+        if source_path.resolve() != target_java:
             shutil.copy2(source_path, target_java)
 
         compile_cmd = [
@@ -304,6 +374,7 @@ def compile_source(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=_build_sandboxed_env(build_dir, include_pythonpath=False),
                 timeout=30,
             )
             elapsed_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
@@ -351,66 +422,48 @@ def compile_source(
         )
 
 
-def run_single_test(
-    run_cmd: list[str],
-    test_case: TestCaseInfo,
-    build_dir: Path,
-    time_limit_sec: float = 2.0,
-    memory_limit_mb: int = 1024,
-    max_preview_bytes: int = 500,
-) -> TestCaseResult:
+def _execute_sandboxed_command(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    stdin_path: Optional[Path],
+    stdout_path: Path,
+    stderr_path: Path,
+    time_limit_sec: float,
+    memory_limit_mb: int,
+    max_output_bytes: int = MAX_CHILD_OUTPUT_BYTES,
+) -> tuple[Optional[int], float, float, bool, bool, bool]:
     """
-    Executes a compiled binary / script against a single test case input file.
-    Streams stdin from test_case.in_path directly, pipes stdout and stderr to temporary files.
-    Enforces time and peak RSS memory watchdog via psutil.
-    Guarantees child process termination on TLE/MLE and closes file handles safely.
-    Compares output against test_case.ans_path using streaming comparator.
+    Executes a subprocess with redirected disk files (no pipe deadlocks or RAM bloat),
+    Windows process-group isolation, and polling TLE/MLE/output-limit enforcement.
+    Guarantees all child file handles are closed cleanly before returning.
     """
-    build_dir.mkdir(parents=True, exist_ok=True)
-    ensure_windows_python_shims(build_dir)
-
-    safe_id = re.sub(r'[^a-zA-Z0-9_\-]', '_', f"{test_case.suite}_{test_case.name}_{uuid.uuid4().hex[:6]}")
-    actual_out_path = build_dir / f"actual_{safe_id}.out"
-    stderr_path = build_dir / f"stderr_{safe_id}.txt"
-
-    if actual_out_path.exists():
-        try:
-            actual_out_path.unlink()
-        except OSError:
-            pass
-
-    if stderr_path.exists():
-        try:
-            stderr_path.unlink()
-        except OSError:
-            pass
-
-    stdin_file = open(test_case.in_path, "rb")
-    stdout_file = open(actual_out_path, "wb")
+    stdin_file = open(stdin_path, "rb") if stdin_path is not None else None
+    stdout_file = open(stdout_path, "wb")
     stderr_file = open(stderr_path, "wb")
-
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    env = os.environ.copy()
-    env["PYTHONUNBUFFERED"] = "1"
-    if os.name == "nt":
-        curr_pypath = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = str(build_dir.resolve()) + (os.pathsep + curr_pypath if curr_pypath else "")
 
     peak_rss = 0
     timed_out = False
     memory_exceeded = False
+    output_exceeded = False
+    proc = None
     start_time = time.perf_counter()
 
+    popen_kwargs: dict[str, Any] = {
+        "stdin": stdin_file if stdin_file is not None else subprocess.DEVNULL,
+        "stdout": stdout_file,
+        "stderr": stderr_file,
+        "cwd": str(cwd.resolve()),
+        "env": env,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
     try:
-        proc = subprocess.Popen(
-            run_cmd,
-            stdin=stdin_file,
-            stdout=stdout_file,
-            stderr=stderr_file,
-            cwd=str(build_dir.resolve()),
-            env=env,
-            creationflags=creationflags,
-        )
+        proc = subprocess.Popen(cmd, **popen_kwargs)
 
         try:
             ps_proc = psutil.Process(proc.pid)
@@ -423,6 +476,15 @@ def run_single_test(
                 timed_out = True
                 kill_process_tree(proc.pid)
                 break
+
+            try:
+                out_bytes = os.fstat(stdout_file.fileno()).st_size + os.fstat(stderr_file.fileno()).st_size
+                if out_bytes > max_output_bytes:
+                    output_exceeded = True
+                    kill_process_tree(proc.pid)
+                    break
+            except OSError:
+                pass
 
             if ps_proc:
                 try:
@@ -447,16 +509,179 @@ def run_single_test(
 
     finally:
         # Guarantee all child file handles are closed on Windows
-        stdin_file.close()
+        if stdin_file is not None:
+            stdin_file.close()
         stdout_file.close()
         stderr_file.close()
 
-        if "proc" in locals() and proc.poll() is None:
+        if proc is not None and proc.poll() is None:
             kill_process_tree(proc.pid)
 
     elapsed_sec = time.perf_counter() - start_time
     time_ms = round(elapsed_sec * 1000.0, 2)
     memory_mb = round(peak_rss / (1024 * 1024), 2)
+    returncode = proc.returncode if proc is not None else None
+    return returncode, time_ms, memory_mb, timed_out, memory_exceeded, output_exceeded
+
+
+def run_custom_checker(
+    checker_cmd: list[str],
+    in_path: Path,
+    ans_path: Optional[Path],
+    actual_out_path: Path,
+    build_dir: Path,
+    *,
+    convention: str = "standard",
+    timeout_sec: float = 5.0,
+    memory_limit_mb: int = 512,
+    max_preview_bytes: int = 500,
+    checker_build_dir: Optional[Path] = None,
+) -> tuple[bool, str]:
+    """
+    Runs a compiled/validated custom special judge inside an isolated work directory.
+    Supports 'standard' (argv: [in, ans, out], exit 0=AC) and
+    'domjudge' (argv: [in, ans, feedback_dir], stdin=out, exit 42=AC / 43=WA).
+    """
+    checker_work_dir = build_dir / f"chk_{uuid.uuid4().hex[:10]}"
+    checker_work_dir.mkdir(parents=True, exist_ok=True)
+    chk_stdout = checker_work_dir / "checker.out"
+    chk_stderr = checker_work_dir / "checker.err"
+    feedback_dir = checker_work_dir / "feedback"
+    norm_conv = (convention or "standard").strip().lower()
+
+    try:
+        if ans_path is not None and Path(ans_path).exists():
+            effective_ans = Path(ans_path).resolve()
+        else:
+            effective_ans = checker_work_dir / "empty.ans"
+            effective_ans.write_text("", encoding="utf-8")
+
+        if norm_conv == "domjudge":
+            feedback_dir.mkdir(parents=True, exist_ok=True)
+            cmd = list(checker_cmd) + [
+                str(in_path.resolve()),
+                str(effective_ans),
+                str(feedback_dir.resolve()),
+            ]
+            stdin_arg: Optional[Path] = actual_out_path
+        else:
+            cmd = list(checker_cmd) + [
+                str(in_path.resolve()),
+                str(effective_ans),
+                str(actual_out_path.resolve()),
+            ]
+            stdin_arg = None
+
+        env_dir = checker_build_dir or build_dir
+        ensure_windows_python_shims(env_dir)
+        env = _build_sandboxed_env(env_dir, include_pythonpath=True)
+
+        returncode, _, _, timed_out, memory_exceeded, output_exceeded = _execute_sandboxed_command(
+            cmd,
+            cwd=checker_work_dir,
+            env=env,
+            stdin_path=stdin_arg,
+            stdout_path=chk_stdout,
+            stderr_path=chk_stderr,
+            time_limit_sec=timeout_sec,
+            memory_limit_mb=memory_limit_mb,
+        )
+
+        if timed_out:
+            return False, f"Custom Checker Time Limit Exceeded (> {timeout_sec}s)"
+        if memory_exceeded:
+            return False, f"Custom Checker Memory Limit Exceeded (> {memory_limit_mb} MB)"
+        if output_exceeded:
+            return False, "Custom Checker Output Limit Exceeded"
+
+        msg = ""
+        feedback_candidates = []
+        if norm_conv == "domjudge":
+            feedback_candidates.extend([
+                feedback_dir / "judgemessage.txt",
+                feedback_dir / "judgeerror.txt",
+            ])
+        feedback_candidates.extend([chk_stderr, chk_stdout])
+
+        cap = min(max_preview_bytes, 400)
+        for cand in feedback_candidates:
+            if cand.exists() and cand.is_file():
+                preview = " ".join(read_file_preview(cand, cap).splitlines()).strip()
+                if preview:
+                    msg = preview
+                    break
+
+        if norm_conv == "domjudge":
+            if returncode == 42:
+                return True, f"Accepted (DOMjudge Checker): {msg}" if msg else "Accepted (DOMjudge Checker)"
+            if returncode == 43:
+                return False, f"Wrong Answer (DOMjudge Checker): {msg}" if msg else "Wrong Answer (DOMjudge Checker)"
+            code_str = str(returncode) if returncode is not None else "unknown"
+            return False, (
+                f"Checker Failed (DOMjudge exit {code_str}, expected 42/43)"
+                + (f": {msg}" if msg else "")
+            )
+
+        if returncode == 0:
+            return True, f"Accepted (Custom Checker): {msg}" if msg else "Accepted (Custom Checker)"
+        code_str = str(returncode) if returncode is not None else "unknown"
+        return False, f"Wrong Answer (Checker exit {code_str})" + (f": {msg}" if msg else "")
+    finally:
+        shutil.rmtree(checker_work_dir, ignore_errors=True)
+
+
+def run_single_test(
+    run_cmd: list[str],
+    test_case: TestCaseInfo,
+    build_dir: Path,
+    time_limit_sec: float = 2.0,
+    memory_limit_mb: int = 1024,
+    max_preview_bytes: int = 500,
+    compare_mode: str = "exact",
+    abs_tol: Optional[float] = None,
+    rel_tol: Optional[float] = None,
+    case_sensitive: bool = True,
+    checker_cmd: Optional[list[str]] = None,
+    checker_convention: str = "standard",
+    checker_build_dir: Optional[Path] = None,
+) -> TestCaseResult:
+    """
+    Executes a compiled binary / script against a single test case input file.
+    Streams stdin from test_case.in_path directly, pipes stdout and stderr to temporary files.
+    Enforces time and peak RSS memory watchdog via psutil.
+    Guarantees child process termination on TLE/MLE and closes file handles safely.
+    Compares output using exact, token/float tolerance, or custom checker mode.
+    """
+    build_dir.mkdir(parents=True, exist_ok=True)
+    ensure_windows_python_shims(build_dir)
+
+    safe_id = re.sub(r'[^a-zA-Z0-9_\-]', '_', f"{test_case.suite}_{test_case.name}_{uuid.uuid4().hex[:6]}")
+    actual_out_path = build_dir / f"actual_{safe_id}.out"
+    stderr_path = build_dir / f"stderr_{safe_id}.txt"
+
+    if actual_out_path.exists():
+        try:
+            actual_out_path.unlink()
+        except OSError:
+            pass
+
+    if stderr_path.exists():
+        try:
+            stderr_path.unlink()
+        except OSError:
+            pass
+
+    env = _build_sandboxed_env(build_dir, include_pythonpath=True)
+    returncode, time_ms, memory_mb, timed_out, memory_exceeded, output_exceeded = _execute_sandboxed_command(
+        run_cmd,
+        cwd=build_dir,
+        env=env,
+        stdin_path=Path(test_case.in_path),
+        stdout_path=actual_out_path,
+        stderr_path=stderr_path,
+        time_limit_sec=time_limit_sec,
+        memory_limit_mb=memory_limit_mb,
+    )
 
     # Read previews (keep data file previews compact, preserve full runtime stderr tracebacks up to 8 KB)
     max_stderr_bytes = max(max_preview_bytes, 8192)
@@ -472,12 +697,49 @@ def run_single_test(
     elif memory_exceeded:
         verdict = Verdict.MLE.value
         diff_message = f"Memory Limit Exceeded (> {memory_limit_mb} MB)"
-    elif proc.returncode != 0:
+    elif output_exceeded:
         verdict = Verdict.RE.value
-        diff_message = f"Runtime Error (Exit Code {proc.returncode})"
+        diff_message = f"Output Limit Exceeded (> {MAX_CHILD_OUTPUT_BYTES // (1024 * 1024)} MB)"
+    elif returncode is None or returncode != 0:
+        verdict = Verdict.RE.value
+        code = returncode if returncode is not None else -1
+        diff_message = f"Runtime Error (Exit Code {code})"
     else:
-        if test_case.ans_path and Path(test_case.ans_path).exists():
-            is_match, diff_msg = compare_outputs(actual_out_path, Path(test_case.ans_path))
+        mode = (compare_mode or "exact").strip().lower()
+        if mode == "custom" and checker_cmd:
+            is_match, diff_msg = run_custom_checker(
+                checker_cmd,
+                Path(test_case.in_path),
+                Path(test_case.ans_path) if test_case.ans_path else None,
+                actual_out_path,
+                build_dir,
+                convention=checker_convention,
+                max_preview_bytes=max_preview_bytes,
+                checker_build_dir=checker_build_dir,
+            )
+            verdict = Verdict.AC.value if is_match else Verdict.WA.value
+            diff_message = diff_msg
+        elif test_case.ans_path and Path(test_case.ans_path).exists():
+            if mode == "float":
+                eff_abs = abs_tol if abs_tol is not None else 1e-6
+                eff_rel = rel_tol if rel_tol is not None else 1e-6
+                is_match, diff_msg = compare_outputs_tokens(
+                    actual_out_path,
+                    Path(test_case.ans_path),
+                    abs_tol=eff_abs,
+                    rel_tol=eff_rel,
+                    case_sensitive=case_sensitive,
+                )
+            elif mode == "tokens" or not case_sensitive:
+                is_match, diff_msg = compare_outputs_tokens(
+                    actual_out_path,
+                    Path(test_case.ans_path),
+                    abs_tol=abs_tol,
+                    rel_tol=rel_tol,
+                    case_sensitive=case_sensitive,
+                )
+            else:
+                is_match, diff_msg = compare_outputs(actual_out_path, Path(test_case.ans_path))
             verdict = Verdict.AC.value if is_match else Verdict.WA.value
             diff_message = diff_msg
         else:
@@ -523,105 +785,44 @@ def run_custom_input(
     build_dir.mkdir(parents=True, exist_ok=True)
     ensure_windows_python_shims(build_dir)
 
-    custom_in_path = build_dir / "custom.in"
-    actual_out_path = build_dir / "custom.out"
-    stderr_path = build_dir / "custom.err"
+    run_id = uuid.uuid4().hex[:12]
+    custom_in_path = build_dir / f"custom_{run_id}.in"
+    actual_out_path = build_dir / f"custom_{run_id}.out"
+    stderr_path = build_dir / f"custom_{run_id}.err"
 
     custom_in_path.write_text(custom_input, encoding="utf-8", errors="replace")
 
-    if actual_out_path.exists():
-        try:
-            actual_out_path.unlink()
-        except OSError:
-            pass
-
-    if stderr_path.exists():
-        try:
-            stderr_path.unlink()
-        except OSError:
-            pass
-
-    stdin_file = open(custom_in_path, "rb")
-    stdout_file = open(actual_out_path, "wb")
-    stderr_file = open(stderr_path, "wb")
-
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    env = os.environ.copy()
-    env["PYTHONUNBUFFERED"] = "1"
-    if os.name == "nt":
-        curr_pypath = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = str(build_dir.resolve()) + (os.pathsep + curr_pypath if curr_pypath else "")
-
-    peak_rss = 0
-    timed_out = False
-    memory_exceeded = False
-    start_time = time.perf_counter()
-
-    try:
-        proc = subprocess.Popen(
-            run_cmd,
-            stdin=stdin_file,
-            stdout=stdout_file,
-            stderr=stderr_file,
-            cwd=str(build_dir.resolve()),
-            env=env,
-            creationflags=creationflags,
-        )
-
-        try:
-            ps_proc = psutil.Process(proc.pid)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            ps_proc = None
-
-        while proc.poll() is None:
-            elapsed = time.perf_counter() - start_time
-            if elapsed > time_limit_sec:
-                timed_out = True
-                kill_process_tree(proc.pid)
-                break
-
-            if ps_proc:
-                try:
-                    rss = ps_proc.memory_info().rss
-                    for child in ps_proc.children(recursive=True):
-                        try:
-                            rss += child.memory_info().rss
-                        except (psutil.NoSuchProcess, psutil.AccessDenied):
-                            pass
-
-                    if rss > peak_rss:
-                        peak_rss = rss
-
-                    if peak_rss > memory_limit_mb * 1024 * 1024:
-                        memory_exceeded = True
-                        kill_process_tree(proc.pid)
-                        break
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    pass
-
-            time.sleep(0.01)
-
-    finally:
-        stdin_file.close()
-        stdout_file.close()
-        stderr_file.close()
-
-        if "proc" in locals() and proc.poll() is None:
-            kill_process_tree(proc.pid)
-
-    elapsed_sec = time.perf_counter() - start_time
-    time_ms = round(elapsed_sec * 1000.0, 2)
-    memory_mb = round(peak_rss / (1024 * 1024), 2)
+    env = _build_sandboxed_env(build_dir, include_pythonpath=True)
+    returncode, time_ms, memory_mb, timed_out, memory_exceeded, output_exceeded = _execute_sandboxed_command(
+        run_cmd,
+        cwd=build_dir,
+        env=env,
+        stdin_path=custom_in_path,
+        stdout_path=actual_out_path,
+        stderr_path=stderr_path,
+        time_limit_sec=time_limit_sec,
+        memory_limit_mb=memory_limit_mb,
+    )
 
     max_stderr_bytes = max(max_preview_bytes, 8192)
     stdout_preview = read_file_preview(actual_out_path, max_preview_bytes)
     stderr_preview = read_file_preview(stderr_path, max_stderr_bytes)
 
+    for tmp_path in (custom_in_path, actual_out_path, stderr_path):
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+
     if timed_out:
         verdict = Verdict.TLE.value
     elif memory_exceeded:
         verdict = Verdict.MLE.value
-    elif proc.returncode != 0:
+    elif output_exceeded:
+        verdict = Verdict.RE.value
+        stderr_preview = (stderr_preview + f"\n[Output Limit Exceeded: > {MAX_CHILD_OUTPUT_BYTES // (1024 * 1024)} MB]").strip()
+    elif returncode is None or returncode != 0:
         verdict = Verdict.RE.value
     else:
         verdict = Verdict.AC.value
@@ -632,5 +833,5 @@ def run_custom_input(
         memory_mb=memory_mb,
         stdout_preview=stdout_preview,
         stderr_preview=stderr_preview,
-        exit_code=proc.returncode if proc.returncode is not None else -1,
+        exit_code=returncode if returncode is not None else -1,
     )

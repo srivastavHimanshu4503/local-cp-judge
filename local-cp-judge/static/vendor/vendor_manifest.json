@@ -1,0 +1,221 @@
+{
+  "versions": {
+    "lucide": "1.94.0",
+    "monaco-editor": "0.45.0",
+    "katex": "0.16.9",
+    "fontsource-inter": "5.3.2",
+    "fontsource-jetbrains-mono": "5.3.1"
+  },
+  "files": {
+    "fonts/fonts.css": {
+      "bytes": 1395,
+      "sha256": "c378f51e7ffc0b1ab1a3982746eef842aeafab3511339a72d0d2324caf00677c",
+      "sri": "sha384-NGkqi99RUECb3H4FOZK9iVSyQNlp10Uv08CFShoTtIbjU231gMW89W4fD+9pT9Ln"
+    },
+    "fonts/inter-latin-400-normal.woff2": {
+      "bytes": 23664,
+      "sha256": "8909904ab6c872eb994093482a88a28eca2cd95912d7b6fecd72103b0dc07edc",
+      "sri": "sha384-tqh0FAOjwwo8QcrfmptsbU/OH9394dupGj2d2zJQ7lFJdE5ouzRr13+2JlwV7vrE"
+    },
+    "fonts/inter-latin-500-normal.woff2": {
+      "bytes": 24272,
+      "sha256": "f3779f1efccc4bdcdf9c0a02ab95bf6bd092ed09c48c08cedc725889edd1d19f",
+      "sri": "sha384-Gc+Y0nUDn4VNPctUxm7fGeC3IzQQsdpCE/TGf0SWGmMNnKzTF/W9wSUX2A3SjV3o"
+    },
+    "fonts/inter-latin-600-normal.woff2": {
+      "bytes": 24452,
+      "sha256": "f9a06e79cd3a2a20951c0f0e28f66dd0e6d3fda73911d640a2125c8fcb78f21a",
+      "sri": "sha384-PgPe7nbXjfWJ+EXT7W6+yMgP76I2DtUpq/Nz+F/CJWQulrcJf6dhnYpmHoPgh0CQ"
+    },
+    "fonts/inter-latin-700-normal.woff2": {
+      "bytes": 24356,
+      "sha256": "6f56409fd3d64bb85f7d070bce20749db2d66b6d63cec586cc22d1c761be2491",
+      "sri": "sha384-NGcYd/FCvDHllHDMcTSfVMPboX0S7euHIaQdNCSO2Bz/MkHMbUyYg7dtiwvrEX1E"
+    },
+    "fonts/jetbrains-mono-latin-400-normal.woff2": {
+      "bytes": 21168,
+      "sha256": "14425ba9c695763c1547f48a206b7aa60350a33ae23de09f0407877f3fcd89eb",
+      "sri": "sha384-/4dCc3INKaFZBsZMku6bd44i8Gr1uXW1GYvdcNjsbHXHh2nGnk9G4RAhHf8hx3GT"
+    },
+    "fonts/jetbrains-mono-latin-500-normal.woff2": {
+      "bytes": 21832,
+      "sha256": "cb182feeed4d798ff6961d3c79f7026279448fca0676438aaecb21f3fc39553a",
+      "sri": "sha384-3iyOQaeJXnQxIW20oqgpGwfOVKUBAjMsLqvIIwa7iIJ+b/4hcIy0H8MDF8CKlE2b"
+    },
+    "fonts/jetbrains-mono-latin-600-normal.woff2": {
+      "bytes": 21860,
+      "sha256": "400c6bfda18d5d14acad1c15d6dcb9f8e13c015e7286317e0b9a482539bef147",
+      "sri": "sha384-CJcnMceWe1sniaYjmkgYIY3CKU5deQQZc389ekYG19zjKrIwnEmdCyVrjyXxdad+"
+    },
+    "katex/contrib/auto-render.min.js": {
+      "bytes": 3478,
+      "sha256": "9cb8dacfc086c2966c9ec4ba54f4a2dc43b7cbe2b33cec1a2743d886c7fb47a7",
+      "sri": "sha384-+VBxd3r6XgURycqtZ117nYw44OOcIax56Z4dCRWbxyPt0Koah1uHoK0o4+/RRE05"
+    },
+    "katex/fonts/KaTeX_AMS-Regular.woff2": {
+      "bytes": 28076,
+      "sha256": "0cdd387c9590a1a9f9794560022dbb59654a7d86f187aa0c81495ad42d3a7308",
+      "sri": "sha384-PY9KakbvJJoGRFr9TsImY6e9PzVmMRFtphQ0xTPhQj7VgIR9nnPXP2nA4P49sNux"
+    },
+    "katex/fonts/KaTeX_Caligraphic-Bold.woff2": {
+      "bytes": 6912,
+      "sha256": "de7701e42cf1f4cf0b766c03fb27977207eee2f4fd5d76fa82188406da43ea4c",
+      "sri": "sha384-GhFwF3Lk94gRRX3fKvK8qVRIaPRKBawaOWoLpTeJCC1rYaTrY7A8sjVjyaJCdvb0"
+    },
+    "katex/fonts/KaTeX_Caligraphic-Regular.woff2": {
+      "bytes": 6908,
+      "sha256": "5d53e70ad607c2352162dec9e0923fb54ecdafaccbf604cd8dcf7d00facb989b",
+      "sri": "sha384-0LpsQdZ8FRkW+0vIhMl+kNMsgYPhTA7pbCJDt43k6AHTpq7dv67sLl+bIaMuOiON"
+    },
+    "katex/fonts/KaTeX_Fraktur-Bold.woff2": {
+      "bytes": 11348,
+      "sha256": "74444efd593c005e3f4573b44524704c0af0a937fe911cca9e94068d0d140d3f",
+      "sri": "sha384-23N9yDc6628Shv+2pdeDIDYIXemJPKfZaANtneHGjhBoaxqeQsZQFBRLj+0/drG9"
+    },
+    "katex/fonts/KaTeX_Fraktur-Regular.woff2": {
+      "bytes": 11316,
+      "sha256": "51814d270d06ff0255dba0799994fa4d8c84d11f09951d47595f4abb1f3602dc",
+      "sri": "sha384-N4B5/o3aSwC8EE7MIGghu2mB6cSIwYHNyiY9bhuVnozyLoHpYT+VEEjdYqJ+7mN7"
+    },
+    "katex/fonts/KaTeX_Main-Bold.woff2": {
+      "bytes": 25324,
+      "sha256": "0f60d1b897938ec918c8ce073092411baf9438f6739465693ff18b0f9d20b021",
+      "sri": "sha384-MnzwPa3V5+Sly78huHTxfNszB+vQQmvhX4O4+m3UZ7LzQoA9wxEhsgxQsvW1y8dV"
+    },
+    "katex/fonts/KaTeX_Main-BoldItalic.woff2": {
+      "bytes": 16780,
+      "sha256": "99cd42a3c072d918f2f44984a807cf7aa16e13545fd0875fc07c6c65f99e715b",
+      "sri": "sha384-XtHiL6YLLShFl6oq2ZOcqTQBsloU+AvJDaGE7Xz/76bt4BWZuJn8tsj7dHnKndKi"
+    },
+    "katex/fonts/KaTeX_Main-Italic.woff2": {
+      "bytes": 16988,
+      "sha256": "97479ca6cce906abc961ecac96faa5f9ca2e61b8e7670d475826bcdee9a7c267",
+      "sri": "sha384-pZ+saBD2/qiUjsKqk1z1NqixWQMZGxYCRcit0Dqfscp5Mj2xUX8bxMm8iKOYsAsQ"
+    },
+    "katex/fonts/KaTeX_Main-Regular.woff2": {
+      "bytes": 26272,
+      "sha256": "c2342cd8b869e01752a9321dc17213fc40d4d04c79688c1d43f2cf316abd7866",
+      "sri": "sha384-K4rU/m6R4ygdFA2s4iphVuNOm4ksiQlo7BPut2DKbuGQFsmOTsh1vie2QdS8+qD/"
+    },
+    "katex/fonts/KaTeX_Math-BoldItalic.woff2": {
+      "bytes": 16400,
+      "sha256": "dc47344dbb6cb5b655c8460d561f4df5f501b90c804ad3c6cec65fe322351ab1",
+      "sri": "sha384-/bG/IuB65SsDidFgz28e7vwT1pxHih+EkPgQpjqmDVtOaSsPi/CXI7uT4nJnozAI"
+    },
+    "katex/fonts/KaTeX_Math-Italic.woff2": {
+      "bytes": 16440,
+      "sha256": "7af58c5ec8f132a2ddde9027c6d7814decce4d3b822a11192a42a20e2e973264",
+      "sri": "sha384-ahAgpD3waV7F+QiHuM0WaQnVF/FMS0RXhS0dsThbGBuwv3RPHoxvT/8UGwzyOATH"
+    },
+    "katex/fonts/KaTeX_SansSerif-Bold.woff2": {
+      "bytes": 12216,
+      "sha256": "e99ae51144bf1232efcc1bfe5add36262c6866b0faab24fa75740e1b98577a62",
+      "sri": "sha384-FWRmzdMUcxpbgWzOqA1THk/7QOuMshS6cTUeprW3TVnzjVrGnO9oCvWhE9lEwgGX"
+    },
+    "katex/fonts/KaTeX_SansSerif-Italic.woff2": {
+      "bytes": 12028,
+      "sha256": "00b26ac825e2095056396e0553b8ac26d3f8ad158c3826e28b4c45b385c4714a",
+      "sri": "sha384-cIAn4buHZvRkXL5LFuK8pAPVzxv0niY78zTOBRHvRmalHZh9IYFAzZQPwNnHj05g"
+    },
+    "katex/fonts/KaTeX_SansSerif-Regular.woff2": {
+      "bytes": 10344,
+      "sha256": "68e8c73ef42afd3ccec58bf0fba302cce448938e7fc020a5e31f8a952eee1342",
+      "sri": "sha384-hFb2fFUxKsM3r80syP3hRUPdmRjMS09eYDF7almTU926xWabYjc1wdbrC7CaV5N/"
+    },
+    "katex/fonts/KaTeX_Script-Regular.woff2": {
+      "bytes": 9644,
+      "sha256": "036d4e95149b69ff9bcc0cd55771efeb25ffa3947293e69acd78d5ac328c684b",
+      "sri": "sha384-A6AdZ/mywRJao07EiGdwk4swWZyx+X1pi9aYMAdEYNUcIzbZzbrOlEnIBFn2tUvI"
+    },
+    "katex/fonts/KaTeX_Size1-Regular.woff2": {
+      "bytes": 5468,
+      "sha256": "6b47c40166b6dbe21a5dfca7718413f2147fd2399be1ba605d8ad39cedf25dfe",
+      "sri": "sha384-vXXP3yBdT6+htUbz5gNLFqA/PE6AUmW++GDGZTnxOaHX2IFPIG1ie1qo3Ra6QXHy"
+    },
+    "katex/fonts/KaTeX_Size2-Regular.woff2": {
+      "bytes": 5208,
+      "sha256": "d04c54219f9eaec6d4d4fd42dfb28785975a4794d6b2fc71e566b9cd6db842dd",
+      "sri": "sha384-hCKAtKJzh4FhbOKEWInGgZoaS+sek0VFv7B866K51w2+KRZ5E6GJcpWQHbEPGPZz"
+    },
+    "katex/fonts/KaTeX_Size3-Regular.woff2": {
+      "bytes": 3624,
+      "sha256": "73d591271b1604960cb10bb90fee021670af7297017e0e98480b332d11f51995",
+      "sri": "sha384-dJES0vnXQqt06SV8gVM87Qsddvp2jjMCSjJ/jfADNWOP1feq4AqxkHeo/HZRTeya"
+    },
+    "katex/fonts/KaTeX_Size4-Regular.woff2": {
+      "bytes": 4928,
+      "sha256": "a4af7d414440a1c1790825cfb700cf9cf43b0f2c4b04f0ebc523011ad9853ec0",
+      "sri": "sha384-N0i7aW7M3/ioHKtRjR78Td+YATjbmUh0waMuUQOjBtv/bp4qTWd58I4etzZ71USy"
+    },
+    "katex/fonts/KaTeX_Typewriter-Regular.woff2": {
+      "bytes": 13568,
+      "sha256": "71d517d67827787cfabdf186914cc3358eda539e37931941f2b2fd4a21f68c0b",
+      "sri": "sha384-EwGF1si4JOX2592vVUMe7CnToRBlq2lo+w+8tVWLrJW5ZiwBuSry7Ozgs+cGHjmB"
+    },
+    "katex/katex.min.css": {
+      "bytes": 23196,
+      "sha256": "505d5f829022bb7b4f24dfee0aa1141cd7bba67afe411d1240335f820960b5c3",
+      "sri": "sha384-n8MVd4RsNIU0tAv4ct0nTaAbDJwPJzDEaqSD1odI+WdtXRGWt2kTvGFasHpSy3SV"
+    },
+    "katex/katex.min.js": {
+      "bytes": 277038,
+      "sha256": "dc84b296ec3e884de093158f760fd9d45b6c7abe58b5381557f4e138f46a58ae",
+      "sri": "sha384-XjKyOOlGwcjNTAIQHIpgOno0Hl1YQqzUOEleOLALmuqehneUG+vnGctmUb0ZY0l8"
+    },
+    "lucide/lucide.min.js": {
+      "bytes": 527953,
+      "sha256": "d45fe1b5878ed67d6dd4aa434c4426b72d82d329f00f0dc029eb64efe63e8ca9",
+      "sri": "sha384-79V7K2ABx1XIcmhJL1nqxIhJIS15boHtocvm5iUGC1xZ+f/rBP81SSy2YJm/k6OG"
+    },
+    "monaco/vs/base/browser/ui/codicons/codicon/codicon.ttf": {
+      "bytes": 77400,
+      "sha256": "b3ffc1af5867d6c901ea05f38ee12f8f8369db4912a91d56156ee9c85bd47dc3",
+      "sri": "sha384-qp1emoncX7nWHffqWvfUwzhFrywtnbeGyOsT0WaZlXAIARYp6s6rKbTelSqQW7PM"
+    },
+    "monaco/vs/base/common/worker/simpleWorker.nls.js": {
+      "bytes": 832,
+      "sha256": "a7b212e2cd848787a8af48fc99c5ce82dee49a8534de42ff4833024e93ca4d19",
+      "sri": "sha384-i22tyq77LWfC4kkoDVQoASC0izd3HV0ZsTwfF4t1MeCzw5r9B20EbBgzCSIt1bTs"
+    },
+    "monaco/vs/base/worker/workerMain.js": {
+      "bytes": 339604,
+      "sha256": "d3acd18994f2571c2511314d049689d1b2d649ba667ee1f7291eb0750c08494f",
+      "sri": "sha384-wMZsV4qzdiVWN9wE02TfiRCXWElEX1ALKM6BeBojaQGqa/c7jbdO5uqEZeyrvv4s"
+    },
+    "monaco/vs/basic-languages/cpp/cpp.js": {
+      "bytes": 6299,
+      "sha256": "f6f92abe974f9338086148c8b0a60fb565ae6edd9246b676fa9d0035f4e8d9eb",
+      "sri": "sha384-w2US6gqj5Ev77csmdGAefcIfSX+fGRrZ7eKfTjFQtHQT0MqTaU7fTFjewXzxKIQ6"
+    },
+    "monaco/vs/basic-languages/java/java.js": {
+      "bytes": 4044,
+      "sha256": "ee57d3885b119a5585180caa2c26498bf6e6640b10481dc9677b7610198c4e2e",
+      "sri": "sha384-Oy5F/tMcukCE63vOZbuP3kXgs4OcBhug5t/d2S8qeXl0eQGGWcDKZAbKhq6JFZMt"
+    },
+    "monaco/vs/basic-languages/python/python.js": {
+      "bytes": 4702,
+      "sha256": "34ed9698f52c310a991ed3a9a375d0ba8d86690bbbcb488cf7ed23606ac6ca84",
+      "sri": "sha384-6OI6lRkcjgeBz+Zt+CJ7ziiy2KcQVFxKjO9mqM+TSIn1hbMdVDWBz7m8vRgoQCXB"
+    },
+    "monaco/vs/editor/editor.main.css": {
+      "bytes": 115427,
+      "sha256": "764a3dde806a7414402e87ce4bf2da4f5bb6f36910d887d5c8ee985c1bdf92bd",
+      "sri": "sha384-wEPX4DLcb8X/8D6XpJSbLB+Kkbta6MLPDGjmGaPjX8v1tLBRY4u2NkNqbGrQH6K9"
+    },
+    "monaco/vs/editor/editor.main.js": {
+      "bytes": 3469378,
+      "sha256": "a79692b8eabd24e0662310c8505d91ab8b85f17db997e4b8f8838980b25bf6df",
+      "sri": "sha384-os9TjZrRjoQTEvsOjrxLJbCM+NLu690WDBQ3xbbca3TCO5tH7sXLweujZYcsk27F"
+    },
+    "monaco/vs/editor/editor.main.nls.js": {
+      "bytes": 96161,
+      "sha256": "76882f9f1ca076a810cc44891fc00e6c3922d51d8c2d41c5093b016eeaa401cd",
+      "sri": "sha384-cix2RIie30iUZhZyK1eVQ62JWBkFq0P/HZxXZd6S1sW4qFpVXX+zPtceiItULQr4"
+    },
+    "monaco/vs/loader.js": {
+      "bytes": 30051,
+      "sha256": "effab18afbb4297a23d9d98be95672e4088c735a0677993c329cf29b48914aed",
+      "sri": "sha384-SF/kPhqG3NMxqsYAbQqHkdF53WQx8yTkY0Ys+M+ayeC20QNujPyyxIuUEdEf0eG/"
+    }
+  }
+}

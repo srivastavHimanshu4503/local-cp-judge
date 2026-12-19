@@ -5,6 +5,10 @@
 
 "use strict";
 
+function isInvalidClientSessionId(sid) {
+  return !sid || !/^[a-zA-Z0-9_\-]{8,64}$/.test(sid) || /^(usr_|default$|admin$|root$|system$|null$|undefined$)/i.test(sid);
+}
+
 function getOrCreateSessionId() {
   const KEY = "localcp_session_id";
   let sid = null;
@@ -12,10 +16,10 @@ function getOrCreateSessionId() {
     sid = localStorage.getItem(KEY);
   } catch (e) {}
 
-  if (!sid || !/^[a-zA-Z0-9_\-]{8,64}$/.test(sid)) {
+  if (isInvalidClientSessionId(sid)) {
     // Try to get existing session from document.cookie as backup
     const m = document.cookie && document.cookie.match(/(?:^|;\s*)cp_session_id=([a-zA-Z0-9_\-]{8,64})/);
-    if (m && m[1]) {
+    if (m && m[1] && !isInvalidClientSessionId(m[1])) {
       sid = m[1];
     } else {
       const rand = (window.crypto && window.crypto.randomUUID)
@@ -36,7 +40,16 @@ function getOrCreateSessionId() {
   return sid;
 }
 
-const SESSION_ID = getOrCreateSessionId();
+let SESSION_ID = getOrCreateSessionId();
+
+function setVerifiedGuestSessionId(newSid) {
+  if (isInvalidClientSessionId(newSid)) return;
+  SESSION_ID = newSid;
+  try {
+    localStorage.setItem("localcp_session_id", newSid);
+    document.cookie = `cp_session_id=${newSid}; path=/; max-age=31536000; SameSite=Lax`;
+  } catch (e) {}
+}
 
 function getActiveScopeKey() {
   return (typeof state !== "undefined" && state.authUser && state.authUser.user_id)
@@ -44,14 +57,38 @@ function getActiveScopeKey() {
     : SESSION_ID;
 }
 
-// Attach X-Session-Id to all same-origin /api/ requests so every guest or signed-in user has an isolated workspace
+function getCookieValue(name) {
+  try {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = document.cookie && document.cookie.match(new RegExp(`(?:^|;\\s*)${escaped}=([^;]+)`));
+    return m && m[1] ? decodeURIComponent(m[1]) : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+// Attach X-Session-Id for anonymous guest requests and X-CSRF-Token on unsafe /api/ calls.
 const _origFetch = window.fetch.bind(window);
-window.fetch = function (input, init = {}) {
+window.fetch = async function (input, init = {}) {
   const urlStr = typeof input === "string" ? input : (input && input.url ? input.url : "");
   if (urlStr.startsWith("/api/")) {
+    const method = String((init && init.method) || (input instanceof Request ? input.method : "GET")).toUpperCase();
     const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
-    if (!headers.has("X-Session-Id")) {
-      headers.set("X-Session-Id", getActiveScopeKey());
+    const isAuthenticated = typeof state !== "undefined" && Boolean(state.authUser && state.authUser.user_id);
+    if (!isAuthenticated && !headers.has("X-Session-Id")) {
+      headers.set("X-Session-Id", SESSION_ID);
+    }
+    if (["POST", "PUT", "DELETE", "PATCH"].includes(method) && !headers.has("X-CSRF-Token")) {
+      let csrf = getCookieValue("cp_csrf_token");
+      if (!csrf) {
+        try {
+          await _origFetch("/api/session");
+          csrf = getCookieValue("cp_csrf_token");
+        } catch (e) {}
+      }
+      if (csrf) {
+        headers.set("X-CSRF-Token", csrf);
+      }
     }
     init = { ...init, headers };
   }
@@ -60,6 +97,8 @@ window.fetch = function (input, init = {}) {
 
 const state = {
   authUser: null,
+  importToken: "",
+  systemStatus: null,
   theme: "leetcode-dark",
   layout: {
     navSidebarOpen: true,
@@ -96,6 +135,7 @@ const state = {
   sampleDirty: false,
   activeFilter: "all",
   activeEventSource: null,
+  activeJudgeController: null,
   isJudging: false,
   judgeTotalTests: 0,
   isConsoleOpen: true,
@@ -107,6 +147,9 @@ const state = {
   solutionSelectedVariant: { python: 0, java: 0, cpp: 0 },
   checklistFilter: "all",
   checklistSearch: "",
+  compareModeByProblem: {},
+  reviews: {},
+  activeCheckerConfig: null,
   submissionHistoryMap: {},
   acceptedCodeMap: {},
   acceptedMetaMap: {},
@@ -250,12 +293,17 @@ const elements = {
   checklistProblemsSummary: document.getElementById("checklist-problems-summary"),
   checklistOverallFill: document.getElementById("checklist-overall-fill"),
   checklistSearchInput: document.getElementById("checklist-search-input"),
+  reviewDueCountBadge: document.getElementById("review-due-count-badge"),
   contestChecklistGrid: document.getElementById("contest-checklist-grid"),
 
   // Linked CP Practice Folders Modal
   practiceFoldersModal: document.getElementById("practice-folders-modal"),
   btnClosePracticeModal: document.getElementById("btn-close-practice-modal"),
   btnClosePracticeDone: document.getElementById("btn-close-practice-done"),
+  practiceOnboardingCard: document.getElementById("practice-onboarding-card"),
+  onboardingToolchainsSummary: document.getElementById("onboarding-toolchains-summary"),
+  btnOnboardingCheckToolchains: document.getElementById("btn-onboarding-check-toolchains"),
+  btnDismissOnboarding: document.getElementById("btn-dismiss-onboarding"),
   practiceFolderInput: document.getElementById("practice-folder-input"),
   btnLinkPracticeFolder: document.getElementById("btn-link-practice-folder"),
   cfHandleInput: document.getElementById("cf-handle-input"),
@@ -405,6 +453,9 @@ const elements = {
   paneConsole: document.getElementById("pane-console"),
   btnToggleConsole: document.getElementById("btn-toggle-console"),
   btnMinimizeConsole: document.getElementById("btn-minimize-console"),
+  compareModeSelect: document.getElementById("compare-mode-select"),
+  btnOpenChecker: document.getElementById("btn-open-checker"),
+  checkerActiveDot: document.getElementById("checker-active-dot"),
   consoleChevronIcon: document.getElementById("console-chevron-icon"),
   btnRunSamples: document.getElementById("btn-run-samples"),
   btnJudgeAll: document.getElementById("btn-judge-all"),
@@ -444,6 +495,8 @@ const elements = {
   lcBannerIcon: document.getElementById("lc-banner-icon"),
   lcBannerTitle: document.getElementById("lc-banner-title"),
   lcBannerSubtitle: document.getElementById("lc-banner-subtitle"),
+  lcBannerReviewStrip: document.getElementById("lc-banner-review-strip"),
+  lcBannerReviewLabel: document.getElementById("lc-banner-review-label"),
   btnBannerChecklist: document.getElementById("btn-banner-checklist"),
   lcPracticeSubmitBar: document.getElementById("lc-practice-submit-bar"),
   btnSubmitExternal: document.getElementById("btn-submit-external"),
@@ -469,6 +522,21 @@ const elements = {
   lcDiagGroup: document.getElementById("lc-diag-group"),
   lcDiagLabel: document.getElementById("lc-diag-label"),
   lcDiagContent: document.getElementById("lc-diag-content"),
+
+  // Custom Special Judge / Checker Modal
+  checkerModal: document.getElementById("checker-modal"),
+  btnCloseCheckerModal: document.getElementById("btn-close-checker-modal"),
+  btnCloseCheckerCancel: document.getElementById("btn-close-checker-cancel"),
+  checkerLangSelect: document.getElementById("checker-lang-select"),
+  checkerConventionSelect: document.getElementById("checker-convention-select"),
+  btnInsertCheckerStarter: document.getElementById("btn-insert-checker-starter"),
+  checkerBundledBar: document.getElementById("checker-bundled-bar"),
+  checkerBundledSelect: document.getElementById("checker-bundled-select"),
+  btnLoadBundledChecker: document.getElementById("btn-load-bundled-checker"),
+  checkerEnabledToggle: document.getElementById("checker-enabled-toggle"),
+  checkerCodeEditor: document.getElementById("checker-code-editor"),
+  checkerModalStatus: document.getElementById("checker-modal-status"),
+  btnSaveChecker: document.getElementById("btn-save-checker"),
   btnCopyLcInput: document.getElementById("btn-copy-lc-input"),
   btnCopyLcOutput: document.getElementById("btn-copy-lc-output"),
   btnCopyLcExpected: document.getElementById("btn-copy-lc-expected"),
@@ -684,9 +752,14 @@ function getActiveStatementUrl(
   { embedded = false } = {}
 ) {
   if (!contestId || !problemId) return "about:blank";
-  const base = `/api/problems/${contestId}/${problemId}/statement`;
+  const base = `/api/problems/${encodeURIComponent(contestId)}/${encodeURIComponent(problemId)}/statement`;
   const params = [];
-  if (state.statementFormat === "pdf") params.push("format=pdf");
+  if (state.statementFormat === "pdf") {
+    params.push("format=pdf");
+  } else {
+    const meta = typeof getThemeMeta === "function" ? getThemeMeta(state.theme) : null;
+    if (meta && meta.isLight) params.push("theme=light");
+  }
   if (embedded) params.push("embed=1");
   return params.length > 0 ? `${base}?${params.join("&")}` : base;
 }
@@ -729,6 +802,14 @@ function updateStatementViewer() {
       : "Open Statement in New Tab";
   }
 
+  if (elements.pdfViewer) {
+    const isPdfMode = state.statementFormat === "pdf" || problem.statement_type === "pdf";
+    if (isPdfMode) {
+      elements.pdfViewer.removeAttribute("sandbox");
+    } else {
+      elements.pdfViewer.setAttribute("sandbox", "allow-scripts allow-popups allow-popups-to-escape-sandbox");
+    }
+  }
   elements.pdfViewer.src = getActiveStatementUrl(state.activeContestId, state.activeProblemId, { embedded: true });
   elements.pdfViewer.style.display = "block";
   elements.pdfFallback.style.display = "none";
@@ -777,7 +858,7 @@ function toggleWordWrap() {
 function initMonacoEditor() {
   if (window.require) {
     window.require.config({
-      paths: { vs: "https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs" },
+      paths: { vs: "/static/vendor/monaco/vs" },
     });
     window.require(["vs/editor/editor.main"], function () {
       registerMonacoThemes();
@@ -868,9 +949,11 @@ function initMonacoEditor() {
       if (state.activeProblem) {
         loadActiveCode();
       }
+    }, function () {
+      enableFallbackEditor();
     });
 
-    // Fallback timer if CDN takes too long
+    // Fallback timer if local AMD bundle fails to initialize
     setTimeout(() => {
       if (!state.isMonacoReady) {
         enableFallbackEditor();
@@ -1253,9 +1336,259 @@ function updateContestChecklistUI() {
   refreshIcons();
 }
 
+function getReviewKey(contestId, problemId) {
+  return `${contestId || ""}::${problemId || ""}`;
+}
+
+function findProblemMetaInContests(contestId, problemId) {
+  const contests = Array.isArray(state.contests) ? state.contests : [];
+  const c = contests.find((item) => item.contest_id === contestId);
+  const p = c && Array.isArray(c.problems) ? c.problems.find((prob) => prob.problem_id === problemId) : null;
+  return { contest: c || null, problem: p || null };
+}
+
+function computeSm2NextState(existing, quality) {
+  const q = Math.max(0, Math.min(5, Number(quality) || 4));
+  const prevReps = existing && Number.isFinite(Number(existing.repetitions)) ? Number(existing.repetitions) : 0;
+  const prevInterval = existing && Number.isFinite(Number(existing.interval_days)) ? Number(existing.interval_days) : 0;
+  const prevEf = existing && Number.isFinite(Number(existing.ease_factor)) ? Number(existing.ease_factor) : 2.5;
+
+  const newEf = Math.max(1.3, prevEf + (0.1 - (5 - q) * (0.08 + (5 - q) * 0.02)));
+  let nextReps = prevReps;
+  let nextInterval = 1;
+  if (q < 3) {
+    nextReps = 0;
+    nextInterval = 1;
+  } else {
+    if (prevReps === 0) {
+      nextInterval = 1;
+    } else if (prevReps === 1) {
+      nextInterval = 6;
+    } else {
+      nextInterval = Math.max(1, Math.round(prevInterval * newEf));
+    }
+    nextReps = prevReps + 1;
+  }
+  const nowMs = Date.now();
+  return {
+    repetitions: nextReps,
+    interval_days: nextInterval,
+    ease_factor: Math.round(newEf * 100) / 100,
+    due_at: nowMs + nextInterval * 86400 * 1000,
+    last_reviewed_at: nowMs,
+    last_quality: q,
+  };
+}
+
+function updateReviewDueBadge() {
+  const reviews = state.reviews && typeof state.reviews === "object" ? state.reviews : {};
+  const nowMs = Date.now();
+  let dueCount = 0;
+  Object.values(reviews).forEach((entry) => {
+    if (entry && Number(entry.due_at || 0) <= nowMs) {
+      dueCount += 1;
+    }
+  });
+  if (elements.reviewDueCountBadge) {
+    elements.reviewDueCountBadge.textContent = dueCount > 99 ? "99+" : String(dueCount);
+    elements.reviewDueCountBadge.style.display = dueCount > 0 ? "inline-flex" : "none";
+  }
+}
+
+function ensureReviewEnrolledOnAc(contestId, problemId) {
+  if (!contestId || !problemId) return;
+  if (!state.reviews || typeof state.reviews !== "object") state.reviews = {};
+  const key = getReviewKey(contestId, problemId);
+  if (state.reviews[key]) return;
+  const { contest, problem } = findProblemMetaInContests(contestId, problemId);
+  const nowMs = Date.now();
+  state.reviews[key] = {
+    key,
+    contest_id: contestId,
+    problem_id: problemId,
+    contest_title: (contest && contest.title) || contestId,
+    short_name: (problem && problem.short_name) || problemId,
+    title: (problem && problem.name) || problemId,
+    repetitions: 1,
+    interval_days: 1,
+    ease_factor: 2.5,
+    due_at: nowMs + 86400 * 1000,
+    last_reviewed_at: nowMs,
+    last_quality: 4,
+    note: "",
+  };
+  updateReviewDueBadge();
+  scheduleUserStateSave(250);
+}
+
+function rateProblemForReview(contestId, problemId, quality) {
+  if (!contestId || !problemId) return;
+  if (!state.reviews || typeof state.reviews !== "object") state.reviews = {};
+  const key = getReviewKey(contestId, problemId);
+  const existing = state.reviews[key] || null;
+  const { contest, problem } = findProblemMetaInContests(contestId, problemId);
+  const nextSm2 = computeSm2NextState(existing, quality);
+  state.reviews[key] = {
+    key,
+    contest_id: contestId,
+    problem_id: problemId,
+    contest_title: (existing && existing.contest_title) || (contest && contest.title) || contestId,
+    short_name: (existing && existing.short_name) || (problem && problem.short_name) || problemId,
+    title: (existing && existing.title) || (problem && problem.name) || problemId,
+    note: (existing && typeof existing.note === "string") ? existing.note : "",
+    ...nextSm2,
+  };
+  updateReviewDueBadge();
+  scheduleUserStateSave(150);
+  if (
+    elements.lcBannerReviewLabel &&
+    state.activeContestId === contestId &&
+    state.activeProblemId === problemId
+  ) {
+    elements.lcBannerReviewLabel.textContent = `Next Review: ${nextSm2.interval_days}d`;
+  }
+  if (
+    elements.contestChecklistModal &&
+    elements.contestChecklistModal.style.display === "flex" &&
+    state.checklistFilter === "reviews"
+  ) {
+    renderContestChecklistModal();
+  }
+}
+
+function formatReviewDueLabel(entry) {
+  const diffMs = Number(entry.due_at || 0) - Date.now();
+  const days = Math.round(diffMs / (86400 * 1000));
+  if (diffMs <= 0) {
+    const overdueDays = Math.abs(days);
+    return {
+      text: overdueDays > 0 ? `Overdue ${overdueDays}d` : "Due today",
+      isOverdue: true,
+    };
+  }
+  return {
+    text: days <= 1 ? "In 1d" : `In ${days}d`,
+    isOverdue: false,
+  };
+}
+
+function renderReviewQueueModalView(query) {
+  const grid = elements.contestChecklistGrid;
+  if (!grid) return;
+  const reviews = state.reviews && typeof state.reviews === "object" ? Object.values(state.reviews) : [];
+  const filtered = query
+    ? reviews.filter((r) => {
+        const hay = `${r.contest_title || ""} ${r.contest_id || ""} ${r.short_name || ""} ${r.title || ""} ${r.note || ""}`.toLowerCase();
+        return hay.includes(query);
+      })
+    : reviews.slice();
+
+  const nowMs = Date.now();
+  const dueList = filtered
+    .filter((r) => Number(r.due_at || 0) <= nowMs)
+    .sort((a, b) => Number(a.due_at || 0) - Number(b.due_at || 0));
+  const upcomingList = filtered
+    .filter((r) => Number(r.due_at || 0) > nowMs)
+    .sort((a, b) => Number(a.due_at || 0) - Number(b.due_at || 0));
+
+  if (dueList.length === 0 && upcomingList.length === 0) {
+    const emptyBox = document.createElement("div");
+    emptyBox.className = "custom-tests-empty";
+    emptyBox.style.gridColumn = "1 / -1";
+    emptyBox.textContent = query
+      ? "No spaced-repetition problems match your search."
+      : "No problems queued for review yet. Solve a problem (Submit AC) and rate its recall in the Verdict Banner.";
+    grid.appendChild(emptyBox);
+    refreshIcons();
+    return;
+  }
+
+  const wrap = document.createElement("div");
+  wrap.className = "review-queue-section";
+
+  const appendGroup = (headingText, items, isDueGroup) => {
+    if (!items.length) return;
+    const h = document.createElement("div");
+    h.className = "review-queue-heading";
+    h.innerHTML = `<span>${escapeHtml(headingText)}</span><span>${items.length}</span>`;
+    wrap.appendChild(h);
+
+    items.forEach((entry) => {
+      const dueMeta = formatReviewDueLabel(entry);
+      const card = document.createElement("div");
+      card.className = `review-card${isDueGroup ? " is-due" : ""}`;
+      card.innerHTML = `
+        <div class="review-card-top">
+          <button type="button" class="review-card-link" title="Open ${escapeHtml(entry.short_name)} · ${escapeHtml(entry.title)}">
+            <span class="checklist-q-slot">${escapeHtml(entry.short_name || entry.problem_id)}</span>
+            <span>${escapeHtml(entry.title || entry.problem_id)}</span>
+          </button>
+          <div class="review-card-meta">
+            <span>${escapeHtml(entry.contest_title || entry.contest_id)}</span>
+            <span>&bull; Interval ${Number(entry.interval_days || 1)}d</span>
+            <span>&bull; EF ${Number(entry.ease_factor || 2.5).toFixed(2)}</span>
+            <span class="review-due-tag${dueMeta.isOverdue ? " is-overdue" : ""}">${escapeHtml(dueMeta.text)}</span>
+          </div>
+        </div>
+        <div class="review-card-controls">
+          <input type="text" class="review-note-input" placeholder="Recall note / key trick / mistake..." aria-label="Recall note for ${escapeHtml(entry.title || entry.problem_id)}" value="${escapeHtml(entry.note || "")}">
+          <div class="review-actions-row">
+            <button type="button" class="review-rate-pill rate-again" data-q="1">Again</button>
+            <button type="button" class="review-rate-pill rate-hard" data-q="3">Hard</button>
+            <button type="button" class="review-rate-pill rate-good" data-q="4">Good</button>
+            <button type="button" class="review-rate-pill rate-easy" data-q="5">Easy</button>
+            <button type="button" class="btn btn-xs btn-outline-subtle btn-review-remove" title="Remove from Review Queue">Remove</button>
+          </div>
+        </div>
+      `;
+
+      card.querySelector(".review-card-link").addEventListener("click", async () => {
+        elements.contestChecklistModal.style.display = "none";
+        await selectContest(entry.contest_id, entry.problem_id);
+      });
+
+      const noteInput = card.querySelector(".review-note-input");
+      if (noteInput) {
+        noteInput.addEventListener("change", () => {
+          if (state.reviews && state.reviews[entry.key]) {
+            state.reviews[entry.key].note = noteInput.value || "";
+            scheduleUserStateSave(200);
+          }
+        });
+      }
+
+      card.querySelectorAll(".review-rate-pill[data-q]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          rateProblemForReview(entry.contest_id, entry.problem_id, Number(btn.dataset.q || 4));
+        });
+      });
+
+      const removeBtn = card.querySelector(".btn-review-remove");
+      if (removeBtn) {
+        removeBtn.addEventListener("click", () => {
+          if (state.reviews && state.reviews[entry.key]) {
+            delete state.reviews[entry.key];
+            updateReviewDueBadge();
+            scheduleUserStateSave(150);
+            renderContestChecklistModal();
+          }
+        });
+      }
+
+      wrap.appendChild(card);
+    });
+  };
+
+  appendGroup("Due Now", dueList, true);
+  appendGroup("Upcoming", upcomingList, false);
+  grid.appendChild(wrap);
+  refreshIcons();
+}
+
 function openContestChecklistModal() {
   if (!elements.contestChecklistModal) return;
   hydrateChecklistFromExistingProgress();
+  updateReviewDueBadge();
   renderContestChecklistModal();
   elements.contestChecklistModal.style.display = "flex";
   refreshIcons();
@@ -1263,6 +1596,7 @@ function openContestChecklistModal() {
 
 function renderContestChecklistModal() {
   if (!elements.contestChecklistGrid) return;
+  updateReviewDueBadge();
   const contests = Array.isArray(state.contests) ? state.contests : [];
   const mainContests = contests.filter((c) => c.contest_id !== "mock-quiz" && !c.is_practice);
   const practiceSheets = contests.filter((c) => c.is_practice);
@@ -1303,6 +1637,10 @@ function renderContestChecklistModal() {
   const query = (state.checklistSearch || "").trim().toLowerCase();
 
   elements.contestChecklistGrid.innerHTML = "";
+  if (filterMode === "reviews") {
+    renderReviewQueueModalView(query);
+    return;
+  }
   contests.forEach((contest) => {
     if (filterMode === "contests" && contest.is_practice) return;
     if (filterMode === "practice" && !contest.is_practice) return;
@@ -1392,6 +1730,27 @@ function renderContestChecklistModal() {
 
     elements.contestChecklistGrid.appendChild(card);
   });
+
+  if (elements.contestChecklistGrid.children.length === 0) {
+    const emptyBox = document.createElement("div");
+    emptyBox.className = "custom-tests-empty";
+    if (filterMode === "practice" && practiceSheets.length === 0 && !query) {
+      emptyBox.innerHTML = `
+        <div style="margin-bottom: 10px;">No local CP practice folders linked yet.</div>
+        <button type="button" id="btn-checklist-link-practice" class="btn btn-outline-subtle">Link a Practice Folder</button>
+      `;
+      const linkBtn = emptyBox.querySelector("#btn-checklist-link-practice");
+      if (linkBtn) {
+        linkBtn.addEventListener("click", () => {
+          elements.contestChecklistModal.style.display = "none";
+          openPracticeFoldersModal();
+        });
+      }
+    } else {
+      emptyBox.textContent = "No matching contests or practice sheets.";
+    }
+    elements.contestChecklistGrid.appendChild(emptyBox);
+  }
 
   refreshIcons();
 }
@@ -3055,7 +3414,9 @@ async function fetchToolchainStatus() {
     const res = await fetch("/api/system/status");
     if (!res.ok) throw new Error("Failed to query toolchains");
     const data = await res.json();
+    state.systemStatus = data;
     renderToolchainsModal(data);
+    updateOnboardingSummary(data);
 
     // Update topbar summary
     const pyOk = data.compilers.python && data.compilers.python.available;
@@ -3067,6 +3428,34 @@ async function fetchToolchainStatus() {
   } catch (err) {
     elements.toolchainSummaryText.textContent = "Toolchains Error";
   }
+}
+
+function updateOnboardingSummary(data, folderCountOverride = null) {
+  if (!elements.practiceOnboardingCard) return;
+  let dismissed = false;
+  try {
+    dismissed = localStorage.getItem("localcp_onboarding_dismissed") === "1";
+  } catch (e) {}
+
+  const comps = (data && data.compilers) || {};
+  const cppOk = Boolean(comps.cpp && comps.cpp.available);
+  const pyOk = Boolean(comps.python && comps.python.available);
+  const javaOk = Boolean(comps.java && comps.java.available);
+
+  if (elements.onboardingToolchainsSummary) {
+    const states = [
+      `Python ${pyOk ? "Ready" : "Missing"}`,
+      `g++ ${cppOk ? "Ready" : "Missing"}`,
+      `Java ${javaOk ? "Ready" : "Missing"}`,
+    ];
+    elements.onboardingToolchainsSummary.textContent = states.join(" • ");
+  }
+
+  const folderCount = folderCountOverride !== null
+    ? folderCountOverride
+    : Number((data && data.linked_practice_count) || 0);
+  const needsSetup = !data || !cppOk || !pyOk || !javaOk || folderCount === 0;
+  elements.practiceOnboardingCard.style.display = (needsSetup && !dismissed) ? "block" : "none";
 }
 
 function renderToolchainsModal(data) {
@@ -3086,8 +3475,8 @@ function renderToolchainsModal(data) {
     row.className = "toolchain-item";
     row.innerHTML = `
       <div class="toolchain-left">
-        <span class="toolchain-name">${item.label}</span>
-        <span class="toolchain-version">${info.version || info.path || "Binary not in PATH"}</span>
+        <span class="toolchain-name">${escapeHtml(item.label)}</span>
+        <span class="toolchain-version">${escapeHtml(info.version || info.path || "Binary not in PATH")}</span>
       </div>
       <span class="toolchain-badge ${info.available ? "badge-ready" : "badge-missing"}">
         ${info.available ? "READY" : "MISSING"}
@@ -3319,6 +3708,11 @@ async function selectProblem(problemId) {
   applyContestModeVisibility();
   updateLeftSubmissionsBadge();
   updateTimerDisplay();
+
+  // Update custom compare mode dropdown & load per-problem custom checker status
+  state.activeCheckerConfig = null;
+  syncCompareModeControl();
+  loadProblemCheckerConfig(state.activeContestId, problemId);
 
   // Load code from disk & hydrate backend submission history / saved AC snapshots
   state.isDirty = false;
@@ -3568,110 +3962,154 @@ async function startJudging(suite) {
   elements.progressFill.style.width = "0%";
 
   const failFast = elements.chkFailFast ? elements.chkFailFast.checked : false;
-  let url = `/api/judge/run-stream?contest_id=${state.activeContestId}&problem_id=${state.activeProblemId}&lang=${state.activeLang}&suite=${suite}&fail_fast=${failFast}&session_id=${encodeURIComponent(getActiveScopeKey())}`;
-  if (state.activeRefPath) {
-    url += `&ref_submission=${encodeURIComponent(state.activeRefPath)}`;
-  }
+  const abortCtrl = new AbortController();
+  state.activeJudgeController = abortCtrl;
 
-  const es = new EventSource(url);
-  state.activeEventSource = es;
-
-  es.addEventListener("status", (e) => {
-    const data = JSON.parse(e.data);
-    elements.progressStageText.textContent = data.message || "Compiling...";
-  });
-
-  es.addEventListener("compile_error", (e) => {
-    const data = JSON.parse(e.data);
-    state.lastCompileError = data.error || "";
-    elements.progressStageText.textContent = "Compilation Error";
-    renderCompileErrorResult(data.error);
-    if (suite !== "sample") {
-      const recorded = recordRunHistory({
-        contestId: runContestId,
-        problemId: runProblemId,
-        kind: runKind,
-        suite,
-        lang: runLang,
-        verdict: "CE",
-        passed: 0,
-        total: 0,
-        compileError: data.error,
-        code: runCodeSnapshot,
-        isReference: runIsRef,
-      });
-      if (suite === "all" && recorded) {
-        openLeftSubmissions(recorded.id);
-      }
-    }
-    stopJudging();
-  });
-
-  es.addEventListener("compile_success", (e) => {
-    const data = JSON.parse(e.data);
-    state.judgeTotalTests = data.total_tests;
-    elements.progressStageText.textContent = `Running tests (0 / ${data.total_tests})...`;
-    elements.progressCountText.textContent = `0 / ${data.total_tests}`;
-  });
-
-  es.addEventListener("test_start", (e) => {
-    const data = JSON.parse(e.data);
-    elements.progressStageText.textContent = `Running test ${data.index} of ${data.total}: ${data.test_name}`;
-    elements.progressCountText.textContent = `${data.index} / ${data.total}`;
-    if (data.total > 0) {
-      elements.progressFill.style.width = `${Math.round(((data.index - 1) / data.total) * 100)}%`;
-    }
-  });
-
-  es.addEventListener("test_result", (e) => {
-    const tcResult = JSON.parse(e.data);
-    state.testResults.push(tcResult);
-    updateFilterCounts();
-
-    const currentCount = state.testResults.length;
-    if (state.judgeTotalTests > 0) {
-      elements.progressCountText.textContent = `${currentCount} / ${state.judgeTotalTests}`;
-      elements.progressFill.style.width = `${Math.round((currentCount / state.judgeTotalTests) * 100)}%`;
-    }
-  });
-
-  es.addEventListener("summary", (e) => {
-    const summary = JSON.parse(e.data);
-    const executedSuite = summary.suite || suite;
-    elements.progressFill.style.width = "100%";
-    elements.progressStageText.textContent = `Completed — ${summary.passed} of ${summary.total} Passed`;
-    renderLeetCodeResult(summary);
-    if (executedSuite !== "sample") {
-      if (executedSuite === "all") {
-        if (summary.overall_verdict === "AC") {
-          markProblemSolvedInTimer(runContestId, runProblemId);
-        } else {
-          recordWrongAttemptInTimer(runContestId, runProblemId, summary.overall_verdict);
+  const dispatchSseEvent = (eventName, rawData) => {
+    if (!rawData) return;
+    if (eventName === "status") {
+      const data = JSON.parse(rawData);
+      elements.progressStageText.textContent = data.message || "Compiling...";
+    } else if (eventName === "compile_error") {
+      const data = JSON.parse(rawData);
+      state.lastCompileError = data.error || "";
+      elements.progressStageText.textContent = "Compilation Error";
+      renderCompileErrorResult(data.error);
+      if (suite !== "sample") {
+        const recorded = recordRunHistory({
+          contestId: runContestId,
+          problemId: runProblemId,
+          kind: runKind,
+          suite,
+          lang: runLang,
+          verdict: "CE",
+          passed: 0,
+          total: 0,
+          compileError: data.error,
+          code: runCodeSnapshot,
+          isReference: runIsRef,
+        });
+        if (suite === "all" && recorded) {
+          openLeftSubmissions(recorded.id);
         }
       }
-      const recorded = recordRunHistory({
-        contestId: runContestId,
-        problemId: runProblemId,
-        kind: runKind,
-        suite: executedSuite,
-        lang: summary.lang || runLang,
-        verdict: summary.overall_verdict,
-        passed: summary.passed,
-        total: summary.total,
-        maxTimeMs: summary.max_time_ms,
-        maxMemoryMb: summary.max_memory_mb,
-        results: state.testResults.slice(),
-        code: runCodeSnapshot,
-        isReference: runIsRef,
-      });
-      if (executedSuite === "all" && recorded && !(state.activeProblem && state.activeProblem.is_practice)) {
-        openLeftSubmissions(recorded.id);
+      stopJudging();
+    } else if (eventName === "compile_success") {
+      const data = JSON.parse(rawData);
+      state.judgeTotalTests = data.total_tests;
+      elements.progressStageText.textContent = `Running tests (0 / ${data.total_tests})...`;
+      elements.progressCountText.textContent = `0 / ${data.total_tests}`;
+    } else if (eventName === "test_start") {
+      const data = JSON.parse(rawData);
+      elements.progressStageText.textContent = `Running test ${data.index} of ${data.total}: ${data.test_name}`;
+      elements.progressCountText.textContent = `${data.index} / ${data.total}`;
+      if (data.total > 0) {
+        elements.progressFill.style.width = `${Math.round(((data.index - 1) / data.total) * 100)}%`;
+      }
+    } else if (eventName === "test_result") {
+      const tcResult = JSON.parse(rawData);
+      state.testResults.push(tcResult);
+      updateFilterCounts();
+
+      const currentCount = state.testResults.length;
+      if (state.judgeTotalTests > 0) {
+        elements.progressCountText.textContent = `${currentCount} / ${state.judgeTotalTests}`;
+        elements.progressFill.style.width = `${Math.round((currentCount / state.judgeTotalTests) * 100)}%`;
+      }
+    } else if (eventName === "summary") {
+      const summary = JSON.parse(rawData);
+      const executedSuite = summary.suite || suite;
+      elements.progressFill.style.width = "100%";
+      elements.progressStageText.textContent = `Completed — ${summary.passed} of ${summary.total} Passed`;
+      renderLeetCodeResult(summary);
+      if (executedSuite !== "sample") {
+        if (executedSuite === "all") {
+          if (summary.overall_verdict === "AC") {
+            markProblemSolvedInTimer(runContestId, runProblemId);
+          } else {
+            recordWrongAttemptInTimer(runContestId, runProblemId, summary.overall_verdict);
+          }
+        }
+        const recorded = recordRunHistory({
+          contestId: runContestId,
+          problemId: runProblemId,
+          kind: runKind,
+          suite: executedSuite,
+          lang: summary.lang || runLang,
+          verdict: summary.overall_verdict,
+          passed: summary.passed,
+          total: summary.total,
+          maxTimeMs: summary.max_time_ms,
+          maxMemoryMb: summary.max_memory_mb,
+          results: state.testResults.slice(),
+          code: runCodeSnapshot,
+          isReference: runIsRef,
+        });
+        if (executedSuite === "all" && recorded && !(state.activeProblem && state.activeProblem.is_practice)) {
+          openLeftSubmissions(recorded.id);
+        }
+      }
+      stopJudging();
+    }
+  };
+
+  try {
+    const res = await fetch("/api/judge/run-stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contest_id: runContestId,
+        problem_id: runProblemId,
+        lang: runLang,
+        suite,
+        fail_fast: failFast,
+        ref_submission: state.activeRefPath || null,
+        compare_mode: getActiveCompareMode(),
+      }),
+      signal: abortCtrl.signal,
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+
+    const flushBlock = (block) => {
+      const lines = block.split(/\r?\n/);
+      let evName = "message";
+      const dataLines = [];
+      for (const ln of lines) {
+        if (ln.startsWith("event:")) {
+          evName = ln.slice(6).trim();
+        } else if (ln.startsWith("data:")) {
+          dataLines.push(ln.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length > 0) {
+        dispatchSseEvent(evName, dataLines.join("\n"));
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() || "";
+      for (const frame of frames) {
+        if (frame.trim()) flushBlock(frame);
       }
     }
-    stopJudging();
-  });
-
-  es.onerror = (err) => {
+    buffer += decoder.decode();
+    if (buffer.trim()) flushBlock(buffer);
+    if (state.isJudging) stopJudging();
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      stopJudging();
+      return;
+    }
     console.error("SSE connection error:", err);
     if (state.isJudging) {
       stopJudging();
@@ -3679,10 +4117,14 @@ async function startJudging(suite) {
     } else {
       stopJudging();
     }
-  };
+  }
 }
 
 function stopJudging() {
+  if (state.activeJudgeController) {
+    state.activeJudgeController.abort();
+    state.activeJudgeController = null;
+  }
   if (state.activeEventSource) {
     state.activeEventSource.close();
     state.activeEventSource = null;
@@ -3701,6 +4143,7 @@ function clearJudgeView() {
   if (elements.judgeEmptyState) elements.judgeEmptyState.style.display = "flex";
   if (elements.leetcodeResultView) elements.leetcodeResultView.style.display = "none";
   if (elements.lcVerdictBannerCard) elements.lcVerdictBannerCard.style.display = "none";
+  if (elements.lcBannerReviewStrip) elements.lcBannerReviewStrip.style.display = "none";
   if (elements.lcCompileErrorBox) elements.lcCompileErrorBox.style.display = "none";
   if (elements.progressBar) elements.progressBar.style.display = "none";
   if (elements.summaryBanner) elements.summaryBanner.style.display = "none";
@@ -3815,10 +4258,25 @@ function renderLeetCodeResult(summary) {
     if (summary.overall_verdict === "AC" && isSubmissionRun) {
       state.problemStatuses[state.activeProblemId] = { verdict: "AC", timestamp: Date.now() };
       contestCompletionInfo = setProblemChecklistState(state.activeContestId, state.activeProblemId, true, "ac");
+      ensureReviewEnrolledOnAc(state.activeContestId, state.activeProblemId);
     } else if (summary.overall_verdict !== "AC") {
       const existing = state.problemStatuses[state.activeProblemId];
       if (!existing || existing.verdict !== "AC") {
         state.problemStatuses[state.activeProblemId] = { verdict: summary.overall_verdict, timestamp: Date.now() };
+      }
+    }
+    if (elements.lcBannerReviewStrip) {
+      const revKey = getReviewKey(state.activeContestId, state.activeProblemId);
+      const revEntry = state.reviews ? state.reviews[revKey] : null;
+      if (summary.overall_verdict === "AC" || revEntry) {
+        elements.lcBannerReviewStrip.style.display = "flex";
+        if (elements.lcBannerReviewLabel) {
+          elements.lcBannerReviewLabel.textContent = revEntry
+            ? `Next Review (${revEntry.interval_days}d):`
+            : "Schedule Review:";
+        }
+      } else {
+        elements.lcBannerReviewStrip.style.display = "none";
       }
     }
     saveProblemStatuses();
@@ -3906,7 +4364,7 @@ function renderLeetCodeResult(summary) {
       const pill = document.createElement("button");
       const isFail = tc.verdict !== "AC";
       pill.className = `lc-case-pill ${isFail ? "failed" : "passed"} ${idx === 0 ? "active" : ""}`;
-      pill.innerHTML = `<span>${tc.test_name}</span>${isFail ? `<span>(${tc.verdict})</span>` : ""}`;
+      pill.innerHTML = `<span>${escapeHtml(tc.test_name)}</span>${isFail ? `<span>(${escapeHtml(tc.verdict)})</span>` : ""}`;
       pill.addEventListener("click", () => {
         elements.lcCasePills.querySelectorAll(".lc-case-pill").forEach((p) => p.classList.remove("active"));
         pill.classList.add("active");
@@ -4444,8 +4902,8 @@ function renderAllTestsTable() {
     row.className = "lc-test-row";
     row.innerHTML = `
       <div class="lc-test-row-left">
-        <span class="verdict-badge ${getVerdictClass(tc.verdict)}">${tc.verdict}</span>
-        <span>${tc.test_name}</span>
+        <span class="verdict-badge ${getVerdictClass(tc.verdict)}">${escapeHtml(tc.verdict)}</span>
+        <span>${escapeHtml(tc.test_name)}</span>
         ${tc.suite === "sample" ? `<span class="badge-tag">Sample</span>` : ""}
       </div>
       <div class="lc-test-row-right">
@@ -4745,9 +5203,11 @@ function renderPracticeFoldersList(folders) {
   if (!elements.practiceFoldersList) return;
   elements.practiceFoldersList.innerHTML = "";
   if (!Array.isArray(folders) || folders.length === 0) {
-    elements.practiceFoldersList.innerHTML = `<div class="custom-tests-empty">No linked CP practice folders yet. Enter a folder path above (e.g. E:\\CP Practice).</div>`;
+    elements.practiceFoldersList.innerHTML = `<div class="custom-tests-empty">No linked CP practice folders yet. Enter a local folder path above (for example C:\\Users\\you\\CP-Practice or ~/cp-practice).</div>`;
+    updateOnboardingSummary(state.systemStatus, 0);
     return;
   }
+  updateOnboardingSummary(state.systemStatus, folders.length);
 
   folders.forEach((f) => {
     const card = document.createElement("div");
@@ -4781,10 +5241,17 @@ function renderPracticeFoldersList(folders) {
   refreshIcons();
 }
 
+function closePracticeFoldersModal() {
+  if (!elements.practiceFoldersModal) return;
+  elements.practiceFoldersModal.style.display = "none";
+  if (elements.btnPracticeFolders) elements.btnPracticeFolders.focus();
+}
+
 async function openPracticeFoldersModal() {
   if (!elements.practiceFoldersModal) return;
   setPracticeModalStatus("");
   elements.practiceFoldersModal.style.display = "flex";
+  updateOnboardingSummary(state.systemStatus);
   await loadPracticeSettings();
   try {
     const res = await fetch("/api/practice/folders");
@@ -4795,6 +5262,9 @@ async function openPracticeFoldersModal() {
     setPracticeModalStatus("Failed to load linked folders.", true);
   }
   refreshIcons();
+  if (elements.practiceFolderInput) {
+    elements.practiceFolderInput.focus();
+  }
 }
 
 async function linkPracticeFolderFromInput() {
@@ -4966,8 +5436,23 @@ async function syncCfVerdicts(handleOverride = null, fromSubmitBar = false) {
   }
 }
 
+async function ensureImportToken() {
+  if (state.importToken) return state.importToken;
+  try {
+    const res = await fetch("/api/practice/bookmarklet-token");
+    if (res.ok) {
+      const data = await res.json();
+      if (data && typeof data.token === "string") {
+        state.importToken = data.token.replace(/[^a-fA-F0-9]/g, "");
+      }
+    }
+  } catch (e) {}
+  return state.importToken;
+}
+
 function buildImportBookmarkletHref() {
   const apiUrl = `${window.location.origin}/api/practice/import-from-url`;
+  const tok = String(state.importToken || "").replace(/[^a-fA-F0-9]/g, "");
   const parts = [
     "(function(){",
     "var stmt=document.querySelector('.problem-statement')||document.querySelector('div.md')||document.querySelector('.content');",
@@ -4985,9 +5470,9 @@ function buildImportBookmarkletHref() {
     "});",
     "var tEl=document.querySelector('.problem-statement .header .title')||document.querySelector('h1');",
     "var title=tEl?tEl.innerText.trim():document.title;",
-    `fetch('${apiUrl}',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:location.href,title:title,statement_html:html,raw_text:text,samples:samples})})`,
+    `fetch('${apiUrl}',{method:'POST',headers:{'Content-Type':'application/json','X-Import-Token':'${tok}'},body:JSON.stringify({url:location.href,title:title,statement_html:html,raw_text:text,samples:samples})})`,
     ".then(function(r){return r.json();})",
-    ".then(function(d){alert('Local CP Judge: '+(d.message||(d.success?'Imported!':'Failed')));})",
+    ".then(function(d){alert('Local CP Judge: '+(d.message||(d.detail||(d.success?'Imported!':'Failed'))));})",
     `.catch(function(e){alert('Local CP Judge error (is server running at ${window.location.origin}?): '+e);});`,
     "})();",
   ];
@@ -5006,10 +5491,11 @@ function setImportModalStatus(msg, isError = false) {
   elements.importModalStatus.className = `practice-modal-status${isError ? " error" : ""}`;
 }
 
-function openImportStatementModal() {
+async function openImportStatementModal() {
   if (!elements.importStatementModal) return;
   setImportModalStatus("");
   if (elements.importStatementTextarea) elements.importStatementTextarea.value = "";
+  await ensureImportToken();
   if (elements.bookmarkletDragLink) {
     elements.bookmarkletDragLink.setAttribute("href", buildImportBookmarkletHref());
   }
@@ -5231,7 +5717,9 @@ function openVisualizerModal(tabOverride = null) {
 }
 
 function exportSolvedArchive() {
-  window.location.href = `/api/export/solved-zip?session_id=${encodeURIComponent(getActiveScopeKey())}`;
+  window.location.href = state.authUser
+    ? "/api/export/solved-zip"
+    : `/api/export/solved-zip?session_id=${encodeURIComponent(SESSION_ID)}`;
 }
 
 let _cmdItems = [];
@@ -5378,11 +5866,79 @@ function initEventListeners() {
     btn.addEventListener("click", () => {
       state.checklistFilter = btn.dataset.checklistFilter || "all";
       document.querySelectorAll(".checklist-filter-btn").forEach((b) => {
-        b.classList.toggle("active", b === btn);
+        const isAct = b === btn;
+        b.classList.toggle("active", isAct);
+        b.setAttribute("aria-selected", isAct ? "true" : "false");
       });
       renderContestChecklistModal();
     });
   });
+
+  // Quick SM-2 confidence rating buttons on Verdict Banner
+  if (elements.lcBannerReviewStrip) {
+    elements.lcBannerReviewStrip.querySelectorAll(".review-rate-pill[data-review-quality]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!state.activeContestId || !state.activeProblemId) return;
+        rateProblemForReview(
+          state.activeContestId,
+          state.activeProblemId,
+          Number(btn.dataset.reviewQuality || 4)
+        );
+      });
+    });
+  }
+
+  // Output compare mode selector & Custom Checker modal controls
+  if (elements.compareModeSelect) {
+    elements.compareModeSelect.addEventListener("change", (e) => {
+      if (!state.activeContestId || !state.activeProblemId) return;
+      const key = getReviewKey(state.activeContestId, state.activeProblemId);
+      const val = e.target.value || "auto";
+      state.compareModeByProblem[key] = val;
+      syncCompareModeControl();
+      scheduleUserStateSave(250);
+    });
+  }
+  if (elements.btnOpenChecker) {
+    elements.btnOpenChecker.addEventListener("click", openCheckerModal);
+  }
+  if (elements.btnCloseCheckerModal) {
+    elements.btnCloseCheckerModal.addEventListener("click", closeCheckerModal);
+  }
+  if (elements.btnCloseCheckerCancel) {
+    elements.btnCloseCheckerCancel.addEventListener("click", closeCheckerModal);
+  }
+  if (elements.checkerModal) {
+    elements.checkerModal.addEventListener("click", (e) => {
+      if (e.target === elements.checkerModal) closeCheckerModal();
+    });
+  }
+  if (elements.btnInsertCheckerStarter) {
+    elements.btnInsertCheckerStarter.addEventListener("click", () => {
+      if (!elements.checkerCodeEditor) return;
+      const lang = (elements.checkerLangSelect && elements.checkerLangSelect.value) || "python";
+      const conv = (elements.checkerConventionSelect && elements.checkerConventionSelect.value) || "standard";
+      elements.checkerCodeEditor.value = getCheckerStarterCode(lang, conv);
+      setCheckerModalStatus("Inserted starter template. Edit logic and click Save Checker.", "success");
+    });
+  }
+  if (elements.btnLoadBundledChecker) {
+    elements.btnLoadBundledChecker.addEventListener("click", () => {
+      const cfg = state.activeCheckerConfig;
+      const files = cfg && Array.isArray(cfg.bundled_files) ? cfg.bundled_files : [];
+      const idx = elements.checkerBundledSelect ? Number(elements.checkerBundledSelect.value || 0) : 0;
+      const picked = files[idx];
+      if (!picked || !elements.checkerCodeEditor) return;
+      if (picked.lang && ["python", "cpp", "java"].includes(picked.lang) && elements.checkerLangSelect) {
+        elements.checkerLangSelect.value = picked.lang;
+      }
+      elements.checkerCodeEditor.value = picked.code || "";
+      setCheckerModalStatus(`Copied ${picked.filename} into editor. Review carefully before saving.`, "success");
+    });
+  }
+  if (elements.btnSaveChecker) {
+    elements.btnSaveChecker.addEventListener("click", saveCheckerFromModal);
+  }
   if (elements.checklistSearchInput) {
     elements.checklistSearchInput.addEventListener("input", (e) => {
       state.checklistSearch = e.target.value || "";
@@ -5395,18 +5951,36 @@ function initEventListeners() {
     elements.btnPracticeFolders.addEventListener("click", openPracticeFoldersModal);
   }
   if (elements.btnClosePracticeModal && elements.practiceFoldersModal) {
-    elements.btnClosePracticeModal.addEventListener("click", () => {
-      elements.practiceFoldersModal.style.display = "none";
-    });
+    elements.btnClosePracticeModal.addEventListener("click", closePracticeFoldersModal);
     elements.practiceFoldersModal.addEventListener("click", (e) => {
       if (e.target === elements.practiceFoldersModal) {
-        elements.practiceFoldersModal.style.display = "none";
+        closePracticeFoldersModal();
       }
     });
   }
   if (elements.btnClosePracticeDone && elements.practiceFoldersModal) {
-    elements.btnClosePracticeDone.addEventListener("click", () => {
-      elements.practiceFoldersModal.style.display = "none";
+    elements.btnClosePracticeDone.addEventListener("click", closePracticeFoldersModal);
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && elements.practiceFoldersModal && elements.practiceFoldersModal.style.display === "flex") {
+      closePracticeFoldersModal();
+    }
+    if (e.key === "Escape" && elements.checkerModal && elements.checkerModal.style.display === "flex") {
+      closeCheckerModal();
+    }
+  });
+  if (elements.btnDismissOnboarding && elements.practiceOnboardingCard) {
+    elements.btnDismissOnboarding.addEventListener("click", () => {
+      try {
+        localStorage.setItem("localcp_onboarding_dismissed", "1");
+      } catch (e) {}
+      elements.practiceOnboardingCard.style.display = "none";
+    });
+  }
+  if (elements.btnOnboardingCheckToolchains && elements.toolchainModal) {
+    elements.btnOnboardingCheckToolchains.addEventListener("click", () => {
+      elements.toolchainModal.style.display = "flex";
+      fetchToolchainStatus();
     });
   }
   if (elements.btnLinkPracticeFolder) {
@@ -5576,14 +6150,33 @@ function initEventListeners() {
     elements.btnStressVsOriginal.addEventListener("click", runStressVsOriginal);
   }
 
-  // Listen for iframe postMessage when Codeforces metadata or importer is triggered inline
+  // Listen for postMessage strictly from the embedded statement iframe
   window.addEventListener("message", async (evt) => {
     if (!evt || !evt.data) return;
+    if (!elements.pdfViewer || evt.source !== elements.pdfViewer.contentWindow) return;
     if (evt.data.type === "practice_problem_updated") {
       const targetProbId = evt.data.problemId || state.activeProblemId;
       await loadContestsList(state.activeContestId);
       if (state.activeContestId && targetProbId) {
         await selectContest(state.activeContestId, targetProbId);
+      }
+    } else if (evt.data.type === "fetch_practice_statement") {
+      const cid = String(evt.data.contestId || state.activeContestId || "");
+      const pid = String(evt.data.problemId || state.activeProblemId || "");
+      if (!cid || !pid) return;
+      try {
+        const res = await fetch(`/api/problems/${encodeURIComponent(cid)}/${encodeURIComponent(pid)}/fetch-statement`, {
+          method: "POST",
+        });
+        const data = await res.json();
+        if (data && (data.enriched_metadata || data.statement_fetched)) {
+          await loadContestsList(state.activeContestId);
+          await selectContest(cid, pid);
+        } else if (data && data.message) {
+          alert(data.message);
+        }
+      } catch (err) {
+        console.warn("Statement fetch error:", err);
       }
     } else if (evt.data.type === "open_practice_importer") {
       openImportStatementModal();
@@ -6517,6 +7110,15 @@ function registerMonacoThemes() {
 }
 
 function syncStatementIframeTheme() {
+  const meta = getThemeMeta(state.theme);
+  try {
+    if (elements.pdfViewer && elements.pdfViewer.contentWindow) {
+      elements.pdfViewer.contentWindow.postMessage(
+        { type: "sync_statement_theme", isLight: Boolean(meta.isLight) },
+        "*"
+      );
+    }
+  } catch (e) {}
   try {
     const doc = elements.pdfViewer && elements.pdfViewer.contentDocument;
     if (!doc) return;
@@ -6668,10 +7270,267 @@ function collectUserStatePayload() {
       activeContestId: state.activeContestId,
       activeProblemId: state.activeProblemId,
       activeLang: state.activeLang,
+      compare_modes: state.compareModeByProblem || {},
     },
+    reviews: state.reviews || {},
     cf_handle: state.cfHandle || "",
     updated_at: Date.now(),
   };
+}
+
+let _checkerOpenerEl = null;
+
+function getActiveCompareMode() {
+  if (!state.activeContestId || !state.activeProblemId) return "auto";
+  const key = getReviewKey(state.activeContestId, state.activeProblemId);
+  return (state.compareModeByProblem && state.compareModeByProblem[key]) || "auto";
+}
+
+function syncCompareModeControl() {
+  const mode = getActiveCompareMode();
+  if (elements.compareModeSelect) {
+    elements.compareModeSelect.value = mode;
+    const autoOpt = elements.compareModeSelect.querySelector('option[value="auto"]');
+    if (autoOpt) {
+      if (state.activeCheckerConfig && state.activeCheckerConfig.enabled) {
+        autoOpt.textContent = "Compare: Auto (Checker)";
+      } else if (state.activeProblem && state.activeProblem.validation_mode === "float") {
+        autoOpt.textContent = "Compare: Auto (Float)";
+      } else {
+        autoOpt.textContent = "Compare: Auto";
+      }
+    }
+  }
+  const chkEnabled = Boolean(state.activeCheckerConfig && state.activeCheckerConfig.enabled);
+  const hasBundled = Boolean(state.activeProblem && state.activeProblem.has_bundled_validator);
+  if (elements.btnOpenChecker) {
+    elements.btnOpenChecker.classList.toggle("is-configured", chkEnabled);
+    elements.btnOpenChecker.title = chkEnabled
+      ? "Custom checker enabled for this problem"
+      : hasBundled
+        ? "Problem archive includes output_validators preview (click to inspect)"
+        : "Configure custom special judge / checker";
+  }
+  if (elements.checkerActiveDot) {
+    elements.checkerActiveDot.style.display = chkEnabled ? "inline-block" : "none";
+  }
+}
+
+async function loadProblemCheckerConfig(contestId, problemId) {
+  if (!contestId || !problemId) return;
+  try {
+    const res = await fetch(`/api/problems/${encodeURIComponent(contestId)}/${encodeURIComponent(problemId)}/checker`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (state.activeContestId !== contestId || state.activeProblemId !== problemId) return;
+    state.activeCheckerConfig = data;
+    syncCompareModeControl();
+  } catch (e) {}
+}
+
+function setCheckerModalStatus(msg, kind = "") {
+  if (!elements.checkerModalStatus) return;
+  if (!msg) {
+    elements.checkerModalStatus.textContent = "";
+    elements.checkerModalStatus.className = "checker-modal-status";
+    return;
+  }
+  elements.checkerModalStatus.textContent = msg;
+  elements.checkerModalStatus.className = `checker-modal-status${kind ? " is-" + kind : ""}`;
+}
+
+function getCheckerStarterCode(lang, convention) {
+  const isDom = convention === "domjudge";
+  if (lang === "cpp") {
+    if (isDom) {
+      return [
+        "#include <bits/stdc++.h>",
+        "using namespace std;",
+        "// DOMjudge protocol: argv = [in_path, ans_path, feedback_dir], actual output on stdin",
+        "// Exit 42 = AC, Exit 43 = WA",
+        "int main(int argc, char* argv[]) {",
+        "    ifstream fin(argv[1]), fans(argv[2]);",
+        "    string a, b;",
+        "    while (fans >> a) {",
+        "        if (!(cin >> b) || a != b) {",
+        "            cerr << \"Mismatch: expected \" << a << \", got \" << b << '\\n';",
+        "            return 43;",
+        "        }",
+        "    }",
+        "    if (cin >> b) return 43;",
+        "    return 42;",
+        "}",
+      ].join("\n");
+    }
+    return [
+      "#include <bits/stdc++.h>",
+      "using namespace std;",
+      "// Standard protocol: argv = [in_path, ans_path, actual_out_path], exit 0 = AC",
+      "int main(int argc, char* argv[]) {",
+      "    ifstream fin(argv[1]), fans(argv[2]), fout(argv[3]);",
+      "    string a, b;",
+      "    while (fans >> a) {",
+      "        if (!(fout >> b) || a != b) {",
+      "            cerr << \"Mismatch: expected \" << a << \", got \" << b << '\\n';",
+      "            return 1;",
+      "        }",
+      "    }",
+      "    if (fout >> b) return 1;",
+      "    return 0;",
+      "}",
+    ].join("\n");
+  }
+  if (lang === "java") {
+    const acCode = isDom ? "42" : "0";
+    const waCode = isDom ? "43" : "1";
+    const outStream = isDom ? "System.in" : "new FileInputStream(args[2])";
+    return [
+      "import java.io.*;",
+      "import java.util.*;",
+      "",
+      "public class Checker {",
+      "    public static void main(String[] args) throws Exception {",
+      "        try (Scanner fans = new Scanner(new FileInputStream(args[1]));",
+      `             Scanner fout = new Scanner(${outStream})) {`,
+      "            while (fans.hasNext()) {",
+      "                if (!fout.hasNext()) System.exit(" + waCode + ");",
+      "                String expected = fans.next();",
+      "                String actual = fout.next();",
+      "                if (!expected.equals(actual)) {",
+      "                    System.err.println(\"Expected \" + expected + \", got \" + actual);",
+      `                    System.exit(${waCode});`,
+      "                }",
+      "            }",
+      "            if (fout.hasNext()) System.exit(" + waCode + ");",
+      "        }",
+      `        System.exit(${acCode});`,
+      "    }",
+      "}",
+    ].join("\n");
+  }
+  if (isDom) {
+    return [
+      "import sys",
+      "from pathlib import Path",
+      "",
+      "# DOMjudge protocol: sys.argv = [script, in_path, ans_path, feedback_dir]",
+      "# Actual program output is read from sys.stdin. Exit 42 = AC, 43 = WA.",
+      "in_path = Path(sys.argv[1])",
+      "ans_path = Path(sys.argv[2])",
+      "expected = ans_path.read_text(encoding='utf-8', errors='replace').split()",
+      "actual = sys.stdin.read().split()",
+      "if expected == actual:",
+      "    sys.exit(42)",
+      "sys.stderr.write(f'Token mismatch: expected {len(expected)}, got {len(actual)}\\n')",
+      "sys.exit(43)",
+    ].join("\n");
+  }
+  return [
+    "import sys",
+    "from pathlib import Path",
+    "",
+    "# Standard protocol: sys.argv = [script, in_path, ans_path, actual_out_path]",
+    "# Exit 0 = AC, non-zero = WA.",
+    "in_path = Path(sys.argv[1])",
+    "ans_path = Path(sys.argv[2])",
+    "out_path = Path(sys.argv[3])",
+    "expected = ans_path.read_text(encoding='utf-8', errors='replace').split()",
+    "actual = out_path.read_text(encoding='utf-8', errors='replace').split()",
+    "if expected == actual:",
+    "    sys.exit(0)",
+    "sys.stderr.write('Output mismatch\\n')",
+    "sys.exit(1)",
+  ].join("\n");
+}
+
+async function openCheckerModal() {
+  if (!elements.checkerModal || !state.activeContestId || !state.activeProblemId) return;
+  _checkerOpenerEl = document.activeElement;
+  setCheckerModalStatus("");
+  elements.checkerModal.style.display = "flex";
+  refreshIcons();
+
+  try {
+    const res = await fetch(
+      `/api/problems/${encodeURIComponent(state.activeContestId)}/${encodeURIComponent(state.activeProblemId)}/checker`
+    );
+    if (res.ok) {
+      const data = await res.json();
+      state.activeCheckerConfig = data;
+      if (elements.checkerLangSelect) elements.checkerLangSelect.value = data.lang || "python";
+      if (elements.checkerConventionSelect) elements.checkerConventionSelect.value = data.convention || "standard";
+      if (elements.checkerEnabledToggle) elements.checkerEnabledToggle.checked = Boolean(data.enabled);
+      if (elements.checkerCodeEditor) elements.checkerCodeEditor.value = data.code || "";
+
+      const bundled = Array.isArray(data.bundled_files) ? data.bundled_files : [];
+      if (elements.checkerBundledBar && elements.checkerBundledSelect) {
+        elements.checkerBundledSelect.innerHTML = "";
+        if (bundled.length > 0) {
+          bundled.forEach((f, idx) => {
+            const opt = document.createElement("option");
+            opt.value = String(idx);
+            opt.textContent = f.filename;
+            elements.checkerBundledSelect.appendChild(opt);
+          });
+          elements.checkerBundledBar.style.display = "flex";
+        } else {
+          elements.checkerBundledBar.style.display = "none";
+        }
+      }
+      syncCompareModeControl();
+    }
+  } catch (err) {
+    setCheckerModalStatus("Failed to load checker config.", "error");
+  }
+
+  if (elements.checkerLangSelect) elements.checkerLangSelect.focus();
+}
+
+function closeCheckerModal() {
+  if (!elements.checkerModal) return;
+  elements.checkerModal.style.display = "none";
+  if (_checkerOpenerEl && typeof _checkerOpenerEl.focus === "function") {
+    try {
+      _checkerOpenerEl.focus();
+    } catch (e) {}
+  }
+  _checkerOpenerEl = null;
+}
+
+async function saveCheckerFromModal() {
+  if (!state.activeContestId || !state.activeProblemId) return;
+  const lang = (elements.checkerLangSelect && elements.checkerLangSelect.value) || "python";
+  const convention = (elements.checkerConventionSelect && elements.checkerConventionSelect.value) || "standard";
+  const enabled = Boolean(elements.checkerEnabledToggle && elements.checkerEnabledToggle.checked);
+  const code = (elements.checkerCodeEditor && elements.checkerCodeEditor.value) || "";
+
+  if (elements.btnSaveChecker) elements.btnSaveChecker.disabled = true;
+  setCheckerModalStatus("Saving custom checker...");
+  try {
+    const res = await fetch(
+      `/api/problems/${encodeURIComponent(state.activeContestId)}/${encodeURIComponent(state.activeProblemId)}/checker`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lang, convention, enabled, code }),
+      }
+    );
+    const data = await res.json();
+    if (!res.ok) {
+      setCheckerModalStatus(data.detail || `Failed to save checker (HTTP ${res.status}).`, "error");
+      return;
+    }
+    state.activeCheckerConfig = data;
+    syncCompareModeControl();
+    setCheckerModalStatus(
+      enabled ? "Saved and enabled for Auto / Custom Checker runs." : "Checker script saved (currently disabled).",
+      "success"
+    );
+  } catch (err) {
+    setCheckerModalStatus("Network error while saving custom checker.", "error");
+  } finally {
+    if (elements.btnSaveChecker) elements.btnSaveChecker.disabled = false;
+  }
 }
 
 function scheduleUserStateSave(delayMs = 400) {
@@ -6724,6 +7583,10 @@ function applySavedUserState(userState) {
   if (userState.problem_statuses && typeof userState.problem_statuses === "object") {
     state.allProblemStatuses = userState.problem_statuses;
   }
+  if (userState.reviews && typeof userState.reviews === "object") {
+    state.reviews = userState.reviews;
+    updateReviewDueBadge();
+  }
   if (userState.cf_handle) {
     state.cfHandle = userState.cf_handle;
     if (elements.cfHandleInput) elements.cfHandleInput.value = userState.cf_handle;
@@ -6733,6 +7596,10 @@ function applySavedUserState(userState) {
     if (prefs.activeContestId) state.activeContestId = prefs.activeContestId;
     if (prefs.activeProblemId) state._pendingInitialProblemId = prefs.activeProblemId;
     if (prefs.activeLang) state.activeLang = normalizeSupportedLang(prefs.activeLang);
+    if (prefs.compare_modes && typeof prefs.compare_modes === "object") {
+      state.compareModeByProblem = prefs.compare_modes;
+      syncCompareModeControl();
+    }
   }
 }
 
@@ -6828,7 +7695,7 @@ function renderAccountModal() {
         <div class="account-avatar-lg">${escapeHtml((u.display_name || u.username)[0].toUpperCase())}</div>
         <div>
           <strong style="display:block;font-size:15px;">${escapeHtml(u.display_name || u.username)}</strong>
-          <span style="font-size:12.5px;color:var(--text-secondary);">@${escapeHtml(u.username)} &bull; Saved inside user_workspaces/${escapeHtml(u.user_id)}</span>
+          <span style="font-size:12.5px;color:var(--text-secondary);">@${escapeHtml(u.username)} &bull; Local Account &bull; Isolated Workspace</span>
         </div>
       </div>
       <div class="account-stats-pair">
@@ -6888,6 +7755,9 @@ async function fetchAuthStatus() {
       await hydrateForActiveScope(data.user_state);
     } else {
       state.authUser = null;
+      if (data.effective_scope_id && data.effective_scope_id !== SESSION_ID) {
+        setVerifiedGuestSessionId(data.effective_scope_id);
+      }
       try {
         localStorage.removeItem("localcp_auth_hint");
       } catch (e) {}
@@ -6916,6 +7786,9 @@ async function handleAuthFormSubmit(e) {
 
   try {
     const isSignup = _authMode === "signup";
+    if (isSignup && password.length < 8) {
+      throw new Error("Password must be at least 8 characters long.");
+    }
     const endpoint = isSignup ? "/api/auth/signup" : "/api/auth/login";
     const body = isSignup
       ? {
