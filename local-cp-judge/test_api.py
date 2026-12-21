@@ -21,6 +21,7 @@ import launch_desktop  # noqa: E402
 from app.comparator import compare_outputs_tokens  # noqa: E402
 from app.main import TEMPLATES_DIR, USER_WORKSPACES_ROOT, WORKSPACES_ROOT  # noqa: E402
 from app.parser import parse_contest_dir  # noqa: E402
+from app.practice import PracticeRegistry  # noqa: E402
 from app.runner import _resolve_python_command, check_toolchains, kill_process_tree, run_custom_checker  # noqa: E402
 from scripts.build_release import build_release  # noqa: E402
 
@@ -765,6 +766,67 @@ def main() -> int:
                 for forbidden in (".venv/", ".local_auth/", "user_workspaces/", "linked_practice_folders.json", ".auth.db"):
                     assert not any(forbidden in n for n in names), f"Portable bundle leaked excluded path {forbidden}"
         print("Verified Step 4 run.sh (LF), desktop wrapper (--headless), and portable offline release builder!")
+
+        # Verify v1.2 AtCoder & CodeChef importer parsers (HTML + plain text) and URL matching
+        with tempfile.TemporaryDirectory(prefix="v12_imp_tmp_") as imp_tmp:
+            imp_reg = PracticeRegistry(Path(imp_tmp))
+            ac_html = (
+                '<div id="task-statement">'
+                '<span class="lang-ja"><section><h3>問題文</h3><p>日本語テスト<span>ネスト</span></p></section></span>'
+                '<span class="lang-en">'
+                '<section><h3>Problem Statement</h3><p>Given N. <img src="/img/diagram.png"></p></section>'
+                '<section><h3>Sample Input 1<span class="btn-copy">Copy</span></h3><pre>3\n1 2 3\n</pre></section>'
+                '<section><h3>Sample Output 1<span class="btn-copy">Copy</span></h3><pre>6\n</pre></section>'
+                '<section><h3>Sample Input 2</h3><pre>2\n4 5\n</pre></section>'
+                '<section><h3>Sample Output 2</h3><pre>9\n</pre></section>'
+                '</span></div>'
+            )
+            assert imp_reg._detect_import_platform("https://atcoder.jp/contests/abc350/tasks/abc350_a", ac_html) == "atcoder"
+            ac_samples = imp_reg._extract_atcoder_samples_from_html(ac_html)
+            assert ac_samples == [
+                {"input": "3\n1 2 3\n", "output": "6\n"},
+                {"input": "2\n4 5\n", "output": "9\n"},
+            ], f"Unexpected AtCoder HTML samples: {ac_samples}"
+            ac_doc = imp_reg.normalize_cf_statement_html(ac_html, title="ABC350 A", platform="atcoder")
+            assert "日本語テスト" not in ac_doc and "Problem Statement" in ac_doc
+            assert "https://atcoder.jp/img/diagram.png" in ac_doc
+            assert "btn-copy" not in ac_doc
+            assert "https://codeforces.com/static/vendor/" not in ac_doc
+
+            ac_text = (
+                "Problem Statement\nCompute sum.\n\n"
+                "Sample Input 1\nCopy\n3\n10 20 30\n\n"
+                "Sample Output 1\nCopy\n60\n\n"
+                "Sample Input 2\n1\n7\n\nSample Output 2\n7\n"
+            )
+            ac_txt_html, ac_txt_samples = imp_reg._raw_text_to_html_and_samples("ABC Sum", ac_text, platform="atcoder")
+            assert ac_txt_samples == [
+                {"input": "3\n10 20 30\n", "output": "60\n"},
+                {"input": "1\n7\n", "output": "7\n"},
+            ], f"Unexpected AtCoder text samples: {ac_txt_samples}"
+            assert "Compute sum." in ac_txt_html
+
+            cc_html = (
+                '<div class="problem-statement-container">'
+                '<p>Chef has N apples. <a href="/problems/TEST">Link</a></p>'
+                '<div data-testid="sample-input-1"><pre>2\n1 2\n</pre></div>'
+                '<div data-testid="sample-output-1"><pre>3\n</pre></div>'
+                '</div>'
+            )
+            assert imp_reg._detect_import_platform("https://www.codechef.com/problems/APPLES", cc_html) == "codechef"
+            cc_samples = imp_reg._extract_codechef_samples_from_html(cc_html)
+            assert cc_samples == [{"input": "2\n1 2\n", "output": "3\n"}], f"Unexpected CodeChef HTML samples: {cc_samples}"
+            cc_doc = imp_reg.normalize_cf_statement_html(cc_html, title="Apples", platform="codechef")
+            assert "https://www.codechef.com/problems/TEST" in cc_doc
+
+            cc_text = (
+                "Chef Apples\nProblem Statement\nAdd two numbers.\n"
+                "Sample 1:\nInput\n2\n3 4\nOutput\n7\n"
+                "Explanation:\n3 + 4 = 7.\n"
+            )
+            _, cc_txt_samples = imp_reg._raw_text_to_html_and_samples("Apples", cc_text, platform="codechef")
+            assert cc_txt_samples == [{"input": "2\n3 4\n", "output": "7\n"}], f"Unexpected CodeChef text samples: {cc_txt_samples}"
+        print("Verified v1.2 AtCoder & CodeChef HTML/text statement & sample parsers!")
 
         print("ALL ENDPOINTS RETURNED 200 OK CLEANLY!")
         return 0

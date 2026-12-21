@@ -191,6 +191,9 @@ BOOKMARKLET_ALLOWED_ORIGINS = frozenset({
     "https://www.codeforces.com",
     "https://mirror.codeforces.com",
     "https://cses.fi",
+    "https://atcoder.jp",
+    "https://www.codechef.com",
+    "https://codechef.com",
 })
 IMPORT_BOOKMARKLET_PATH = "/api/practice/import-from-url"
 

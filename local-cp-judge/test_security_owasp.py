@@ -60,6 +60,7 @@ def _http_call(
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/json")
+    req_headers.setdefault("Connection", "close")
     req = urllib.request.Request(base_url + path, data=data, headers=req_headers, method=method)
     do_open = opener.open if opener else urllib.request.urlopen
     try:
@@ -207,6 +208,40 @@ def run_suite() -> int:
                 headers={"Origin": "https://codeforces.com", "X-Import-Token": "invalid-token"},
             )[0] == 403,
             "A01 invalid bookmarklet token accepted",
+        )
+        for allowed_origin in ("https://atcoder.jp", "https://www.codechef.com", "https://codechef.com"):
+            opt_sc, _, opt_hdrs = _http_call(
+                base_url,
+                "/api/practice/import-from-url",
+                method="OPTIONS",
+                headers={
+                    "Origin": allowed_origin,
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Private-Network": "true",
+                },
+            )
+            _require(
+                opt_sc == 200 and opt_hdrs.get("access-control-allow-origin") == allowed_origin,
+                f"A01 bookmarklet OPTIONS preflight failed for {allowed_origin}: {opt_sc}",
+            )
+            _require(
+                _http_call(
+                    base_url,
+                    "/api/practice/import-from-url",
+                    method="POST",
+                    payload={"raw_text": "test"},
+                    headers={"Origin": allowed_origin, "X-Import-Token": "invalid-token"},
+                )[0] == 403,
+                f"A01 invalid bookmarklet token accepted from {allowed_origin}",
+            )
+        _require(
+            _http_call(
+                base_url,
+                "/api/practice/import-from-url",
+                method="OPTIONS",
+                headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "POST"},
+            )[0] == 403,
+            "A01 disallowed bookmarklet OPTIONS origin accepted",
         )
         _require(
             _http_call(base_url, "/api/practice/bookmarklet-token", headers={"X-Forwarded-For": "1.2.3.4"})[0] == 403,

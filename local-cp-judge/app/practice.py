@@ -1178,13 +1178,169 @@ class PracticeRegistry:
         )
         return res
 
-    def normalize_cf_statement_html(self, raw_html: str, title: str = "Problem Statement") -> str:
+    def _detect_import_platform(
+        self,
+        url: Optional[str],
+        raw_html: str = "",
+        raw_text: str = "",
+    ) -> str:
+        """Detects judge platform ('atcoder', 'codechef', 'cses', or 'codeforces') from URL or content."""
+        u = (url or "").strip().lower()
+        if u:
+            host = (urlparse(u).hostname or "").lower()
+            if host == "atcoder.jp" or host.endswith(".atcoder.jp"):
+                return "atcoder"
+            if host == "codechef.com" or host.endswith(".codechef.com"):
+                return "codechef"
+            if host == "cses.fi" or host.endswith(".cses.fi"):
+                return "cses"
+            if host == "codeforces.com" or host.endswith(".codeforces.com"):
+                return "codeforces"
+
+        low_html = (raw_html or "").lower()
+        low_text = (raw_text or "").lower()
+        if "task-statement" in low_html or 'class="lang-en"' in low_html or "class='lang-en'" in low_html:
+            return "atcoder"
+        if re.search(r"(?:^|\n)\s*sample input\s+1\b", low_text) and re.search(r"(?:^|\n)\s*sample output\s+1\b", low_text):
+            return "atcoder"
+        if "problem-statement-container" in low_html or "data-testid=\"sample-input" in low_html or "codechef" in low_html:
+            return "codechef"
+        if re.search(r"(?:^|\n)\s*sample\s+\d+\s*:", low_text) and re.search(r"(?:^|\n)\s*input\s*(?:\n|$)", low_text):
+            return "codechef"
+        if "cses" in low_html and "problemset" in low_html:
+            return "cses"
+        return "codeforces"
+
+    @staticmethod
+    def _strip_lang_span_by_class(raw_html: str, drop_class: str) -> str:
+        """Removes balanced <span class='...drop_class...'> blocks (used to drop AtCoder .lang-ja duplicates)."""
+        token_re = re.compile(r"<(/?)span\b([^>]*)>", re.IGNORECASE)
+        out: list[str] = []
+        pos = 0
+        drop_depth = 0
+        for m in token_re.finditer(raw_html):
+            if drop_depth == 0:
+                out.append(raw_html[pos:m.start()])
+            is_close = m.group(1) == "/"
+            attrs = m.group(2) or ""
+            if not is_close:
+                cls_match = re.search(r'\bclass\s*=\s*["\']([^"\']*)["\']', attrs, re.IGNORECASE)
+                classes = cls_match.group(1).lower().split() if cls_match else []
+                if drop_depth > 0:
+                    drop_depth += 1
+                elif drop_class.lower() in classes:
+                    drop_depth = 1
+                else:
+                    out.append(m.group(0))
+            else:
+                if drop_depth > 0:
+                    drop_depth -= 1
+                else:
+                    out.append(m.group(0))
+            pos = m.end()
+        if drop_depth == 0:
+            out.append(raw_html[pos:])
+        return "".join(out)
+
+    @staticmethod
+    def _clean_pre_text(raw_pre_inner: str) -> str:
+        ci = re.sub(r'<div[^>]*class=["\']test-example-line[^"\']*["\'][^>]*>', "", raw_pre_inner)
+        ci = ci.replace("</div>", "\n")
+        ci = re.sub(r"<br\s*/?>", "\n", ci, flags=re.IGNORECASE)
+        return html_lib.unescape(re.sub(r"<[^>]+>", "", ci)).strip("\r\n")
+
+    def _extract_atcoder_samples_from_html(self, raw_html: str) -> list[dict[str, str]]:
+        """Extracts ordered Sample Input/Output N pairs from AtCoder HTML (preferring English)."""
+        src = raw_html
+        if re.search(r'\bclass=["\'][^"\']*\blang-en\b', src, re.IGNORECASE):
+            src = self._strip_lang_span_by_class(src, "lang-ja")
+
+        in_map: dict[int, str] = {}
+        out_map: dict[int, str] = {}
+        in_pat = re.compile(
+            r"<h3[^>]*>\s*Sample\s+Input\s*(\d+)[\s\S]*?</h3>\s*(?:<div[^>]*>[\s\S]*?</div>\s*)?<pre[^>]*>([\s\S]*?)</pre>",
+            re.IGNORECASE,
+        )
+        out_pat = re.compile(
+            r"<h3[^>]*>\s*Sample\s+Output\s*(\d+)[\s\S]*?</h3>\s*(?:<div[^>]*>[\s\S]*?</div>\s*)?<pre[^>]*>([\s\S]*?)</pre>",
+            re.IGNORECASE,
+        )
+        for m in in_pat.finditer(src):
+            in_map[int(m.group(1))] = self._clean_pre_text(m.group(2))
+        for m in out_pat.finditer(src):
+            out_map[int(m.group(1))] = self._clean_pre_text(m.group(2))
+
+        samples: list[dict[str, str]] = []
+        for idx in sorted(in_map.keys()):
+            if idx in out_map and in_map[idx].strip():
+                samples.append({"input": in_map[idx] + "\n", "output": out_map[idx] + "\n"})
+        return samples
+
+    def _extract_codechef_samples_from_html(self, raw_html: str) -> list[dict[str, str]]:
+        """Extracts sample input/output pairs from CodeChef HTML containers."""
+        samples: list[dict[str, str]] = []
+        # 1. Explicit data-testid / sample-input / sample-output blocks
+        ins = re.findall(
+            r'(?:data-testid|class)=["\'][^"\']*sample[-_]?input[^"\']*["\'][^>]*>[\s\S]*?<pre[^>]*>([\s\S]*?)</pre>',
+            raw_html,
+            re.IGNORECASE,
+        )
+        outs = re.findall(
+            r'(?:data-testid|class)=["\'][^"\']*sample[-_]?output[^"\']*["\'][^>]*>[\s\S]*?<pre[^>]*>([\s\S]*?)</pre>',
+            raw_html,
+            re.IGNORECASE,
+        )
+        if ins and outs and len(ins) == len(outs):
+            for ri, ro in zip(ins, outs):
+                ci = self._clean_pre_text(ri)
+                co = self._clean_pre_text(ro)
+                if ci.strip():
+                    samples.append({"input": ci + "\n", "output": (co + "\n") if co else ""})
+            if samples:
+                return samples
+
+        # 2. Classic CodeChef / table-style `Sample 1: ... Input ... <pre> ... Output ... <pre>`
+        blk_pat = re.compile(
+            r"Input\s*:?\s*</(?:h[2-5]|strong|b|div|p|th)>\s*<pre[^>]*>([\s\S]*?)</pre>"
+            r"[\s\S]{0,400}?"
+            r"Output\s*:?\s*</(?:h[2-5]|strong|b|div|p|th)>\s*<pre[^>]*>([\s\S]*?)</pre>",
+            re.IGNORECASE,
+        )
+        for m in blk_pat.finditer(raw_html):
+            ci = self._clean_pre_text(m.group(1))
+            co = self._clean_pre_text(m.group(2))
+            if ci.strip():
+                samples.append({"input": ci + "\n", "output": (co + "\n") if co else ""})
+        return samples
+
+    @staticmethod
+    def _strip_copy_lines(block: str) -> str:
+        kept = [ln for ln in (block or "").splitlines() if ln.strip().lower() not in {"copy", "copied!"}]
+        return "\n".join(kept).strip()
+
+    def normalize_cf_statement_html(
+        self,
+        raw_html: str,
+        title: str = "Problem Statement",
+        platform: str = "codeforces",
+    ) -> str:
         """
-        Formats imported Codeforces `.problem-statement` HTML into crisp Obsidian Dark HTML
-        using KaTeX math auto-rendering (`$$$...$$$` -> `$...$`), clean sample pre blocks,
-        and absolute Codeforces asset links. Safe to run on both raw snippets and full HTML docs.
+        Formats imported Codeforces / AtCoder / CodeChef / CSES HTML into crisp dark/light-compatible
+        HTML with offline KaTeX auto-rendering and safe absolute asset links.
         """
+        eff_platform = (platform or "codeforces").strip().lower()
         body_html = (raw_html or "").strip()
+
+        if eff_platform == "atcoder":
+            if re.search(r'\bclass=["\'][^"\']*\blang-en\b', body_html, re.IGNORECASE):
+                body_html = self._strip_lang_span_by_class(body_html, "lang-ja")
+            body_html = re.sub(
+                r'<span[^>]*class=["\'][^"\']*\bbtn-copy\b[^"\']*["\'][^>]*>[\s\S]*?</span>',
+                "",
+                body_html,
+                flags=re.IGNORECASE,
+            )
+
         stmt_match = re.search(
             r'(<div\s+class=["\'][^"\']*\bproblem-statement\b[^"\']*["\'][^>]*>[\s\S]*)$',
             body_html,
@@ -1199,19 +1355,24 @@ class PracticeRegistry:
         body_html = re.sub(r"<mjx-assistive-mml[\s\S]*?</mjx-assistive-mml>", "", body_html, flags=re.IGNORECASE)
         body_html = re.sub(r'<script[^>]*type=["\']math/tex[^"\']*["\'][^>]*>[\s\S]*?</script>', "", body_html, flags=re.IGNORECASE)
 
-        # Resolve relative Codeforces asset URLs
-        body_html = re.sub(r'(\b(?:src|href)=["\'])/', r'\1https://codeforces.com/', body_html, flags=re.IGNORECASE)
+        # Resolve relative platform asset URLs without rewriting local /static/vendor/ paths
+        base_hosts = {
+            "atcoder": "https://atcoder.jp/",
+            "codechef": "https://www.codechef.com/",
+            "cses": "https://cses.fi/",
+            "codeforces": "https://codeforces.com/",
+        }
+        origin_prefix = base_hosts.get(eff_platform, "https://codeforces.com/")
+        body_html = re.sub(
+            r'(\b(?:src|href)=["\'])/(?!/|static/vendor/)',
+            rf"\1{origin_prefix}",
+            body_html,
+            flags=re.IGNORECASE,
+        )
 
         # Normalize sample <pre> blocks containing CF .test-example-line children into clean text
         def _clean_cf_pre(m: re.Match[str]) -> str:
-            inner_pre = m.group(1)
-            if "test-example-line" in inner_pre:
-                ci = re.sub(r'<div[^>]*class=["\']test-example-line[^"\']*["\'][^>]*>', "", inner_pre)
-                ci = ci.replace("</div>", "\n").replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n")
-                clean_txt = html_lib.unescape(re.sub(r"<[^>]+>", "", ci)).strip("\r\n")
-                return f'<pre class="cf-sample-pre">{html_lib.escape(clean_txt)}</pre>'
-            clean_txt = html_lib.unescape(re.sub(r"<br\s*/?>", "\n", inner_pre, flags=re.IGNORECASE))
-            clean_txt = re.sub(r"<[^>]+>", "", clean_txt).strip("\r\n")
+            clean_txt = self._clean_pre_text(m.group(1))
             return f'<pre class="cf-sample-pre">{html_lib.escape(clean_txt)}</pre>'
 
         body_html = re.sub(
@@ -1261,34 +1422,77 @@ class PracticeRegistry:
         self,
         title: str,
         raw_text: str,
+        platform: str = "codeforces",
     ) -> tuple[str, list[dict[str, str]]]:
         """
-        Converts pasted Codeforces/AtCoder/CSES plain text (e.g. Ctrl+A -> Ctrl+C from browser)
+        Converts pasted Codeforces/AtCoder/CodeChef/CSES plain text (e.g. Ctrl+A -> Ctrl+C from browser)
         into clean semantic HTML with KaTeX math rendering AND extracts sample pairs automatically.
         """
         lines = [ln.rstrip() for ln in (raw_text or "").splitlines()]
         samples: list[dict[str, str]] = []
-
-        # Extract sample Input(Copy) / Output(Copy) blocks
+        eff_platform = (platform or "codeforces").strip().lower()
         text_norm = "\n".join(lines)
-        pair_pattern = re.compile(
-            r"(?:^|\n)\s*Input(?:Copy)?\s*\n([\s\S]*?)\n\s*Output(?:Copy)?\s*\n([\s\S]*?)(?=\n\s*(?:Input(?:Copy)?|Note|Examples?)\s*(?:\n|$)|\Z)",
-            re.IGNORECASE,
-        )
-        for m in pair_pattern.finditer(text_norm):
-            in_blk = m.group(1).strip()
-            out_blk = m.group(2).strip()
-            if in_blk:
-                samples.append({"input": in_blk + "\n", "output": (out_blk + "\n") if out_blk else ""})
 
-        # Trim noisy Codeforces navigation header before actual statement if pasted whole page
+        # 1. AtCoder: Sample Input N / Sample Output N
+        if eff_platform == "atcoder" or re.search(r"(?:^|\n)\s*Sample\s+Input\s+\d+", text_norm, re.IGNORECASE):
+            ac_in_map: dict[int, str] = {}
+            ac_out_map: dict[int, str] = {}
+            ac_pat = re.compile(
+                r"(?:^|\n)\s*Sample\s+(Input|Output)\s+(\d+)(?:\s*Copy)?\s*\n([\s\S]*?)(?=\n\s*(?:Sample\s+(?:Input|Output)\s+\d+|Constraints|Notes?|Problem\s+Statement)\b|\Z)",
+                re.IGNORECASE,
+            )
+            for m in ac_pat.finditer(text_norm):
+                kind = m.group(1).lower()
+                idx = int(m.group(2))
+                blk = self._strip_copy_lines(m.group(3))
+                if kind == "input":
+                    ac_in_map[idx] = blk
+                else:
+                    ac_out_map[idx] = blk
+            for idx in sorted(ac_in_map.keys()):
+                if idx in ac_out_map and ac_in_map[idx]:
+                    samples.append({"input": ac_in_map[idx] + "\n", "output": ac_out_map[idx] + "\n"})
+
+        # 2. CodeChef: Sample N: / Input / Output
+        if not samples and (eff_platform == "codechef" or re.search(r"(?:^|\n)\s*Sample\s+\d+\s*:", text_norm, re.IGNORECASE)):
+            cc_pat = re.compile(
+                r"(?:^|\n)\s*Sample\s+\d+\s*:?\s*\n\s*Input\s*:?(?:\s*Copy)?\s*\n([\s\S]*?)\n\s*Output\s*:?(?:\s*Copy)?\s*\n([\s\S]*?)(?=\n\s*(?:Sample\s+\d+|Explanation|Subtasks?|Constraints|Note)\b|\Z)",
+                re.IGNORECASE,
+            )
+            for m in cc_pat.finditer(text_norm):
+                in_blk = self._strip_copy_lines(m.group(1))
+                out_blk = self._strip_copy_lines(m.group(2))
+                if in_blk:
+                    samples.append({"input": in_blk + "\n", "output": (out_blk + "\n") if out_blk else ""})
+
+        # 3. Codeforces / Generic: Input(Copy) / Output(Copy)
+        if not samples:
+            pair_pattern = re.compile(
+                r"(?:^|\n)\s*Input\s*:?(?:\s*Copy)?\s*\n([\s\S]*?)\n\s*Output\s*:?(?:\s*Copy)?\s*\n([\s\S]*?)(?=\n\s*(?:Input\s*:?(?:\s*Copy)?|Note|Examples?|Explanation|Constraints|Subtasks?)\s*(?:\n|$)|\Z)",
+                re.IGNORECASE,
+            )
+            for m in pair_pattern.finditer(text_norm):
+                in_blk = self._strip_copy_lines(m.group(1))
+                out_blk = self._strip_copy_lines(m.group(2))
+                if in_blk:
+                    samples.append({"input": in_blk + "\n", "output": (out_blk + "\n") if out_blk else ""})
+
+        # Trim noisy navigation header before actual statement if pasted whole page
         start_idx = 0
         for idx, ln in enumerate(lines):
-            if "memory limit per test" in ln.lower() or "standard input" in ln.lower():
+            low_ln = ln.lower()
+            if "memory limit per test" in low_ln or "standard input" in low_ln:
                 start_idx = max(0, idx - 2)
                 break
+            if low_ln.strip() in ("problem statement", "time limit:") and idx > 0:
+                start_idx = idx
+                break
 
-        section_heads = {"input", "output", "example", "examples", "note", "notes", "constraints"}
+        section_heads = {
+            "problem statement", "input", "output", "input:", "output:",
+            "example", "examples", "note", "notes", "constraints",
+            "explanation", "subtasks", "input format", "output format",
+        }
         html_parts = [f"<h1>{html_lib.escape(title)}</h1>"]
         for ln in lines[start_idx:]:
             stripped = ln.strip()
@@ -1339,10 +1543,12 @@ class PracticeRegistry:
         return doc, samples
 
     def _find_problems_by_url(self, url: str) -> list[tuple[str, ProblemMeta]]:
-        """Matches an imported URL (e.g. codeforces.com/contest/1834/problem/A) across linked practice sheets."""
+        """Matches an imported URL (Codeforces, AtCoder, CodeChef, or CSES) across linked practice sheets."""
         u = (url or "").strip()
         cf_cid: Optional[str] = None
         cf_idx: Optional[str] = None
+        ac_task: Optional[str] = None
+        cc_code: Optional[str] = None
 
         m1 = re.search(r"codeforces\.com/(?:contest|problemset/problem)/(\d+)/([A-Za-z0-9]+)", u, re.IGNORECASE)
         if m1:
@@ -1352,12 +1558,25 @@ class PracticeRegistry:
             if m2:
                 cf_cid, cf_idx = m2.group(1), m2.group(2).upper()
 
+        m_ac = re.search(r"atcoder\.jp/contests/[A-Za-z0-9_\-]+/tasks/([A-Za-z0-9_\-]+)", u, re.IGNORECASE)
+        if m_ac:
+            ac_task = m_ac.group(1).lower()
+
+        m_cc = re.search(r"codechef\.com/(?:[A-Za-z0-9_\-]+/)?problems/([A-Za-z0-9_\-]+)", u, re.IGNORECASE)
+        if m_cc:
+            cc_code = m_cc.group(1).upper()
+
         hits: list[tuple[str, ProblemMeta]] = []
         for sheet in self.list_sheets():
             for p in sheet.problems:
+                pid_low = p.problem_id.lower()
                 if cf_cid and cf_idx and p.cf_contest_id == cf_cid and (p.cf_index or "").upper() == cf_idx:
                     hits.append((sheet.contest_id, p))
                 elif u and p.external_url and u.rstrip("/").lower() == p.external_url.rstrip("/").lower():
+                    hits.append((sheet.contest_id, p))
+                elif ac_task and (pid_low == ac_task or pid_low.endswith(f"_{ac_task}")):
+                    hits.append((sheet.contest_id, p))
+                elif cc_code and (p.problem_id.upper() == cc_code or p.short_name.upper() == cc_code):
                     hits.append((sheet.contest_id, p))
         return hits
 
@@ -1392,24 +1611,34 @@ class PracticeRegistry:
             {"input": s.input, "output": s.output} for s in (payload.samples or []) if (s.input or "").strip()
         ]
 
+        platform = self._detect_import_platform(payload.url, raw_html, raw_text)
         if raw_html:
             # Extract sample tests cleanly if bookmarklet didn't pass explicit samples array
             if not extracted_samples:
-                inputs = re.findall(r'<div\s+class=["\']input["\'][^>]*>[\s\S]*?<pre[^>]*>([\s\S]*?)</pre>', raw_html, re.IGNORECASE)
-                outputs = re.findall(r'<div\s+class=["\']output["\'][^>]*>[\s\S]*?<pre[^>]*>([\s\S]*?)</pre>', raw_html, re.IGNORECASE)
-                if inputs and outputs and len(inputs) == len(outputs):
-                    for raw_in, raw_out in zip(inputs, outputs):
-                        ci = re.sub(r'<div[^>]*class=["\']test-example-line[^"\']*["\'][^>]*>', '', raw_in)
-                        ci = ci.replace("</div>", "\n").replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n")
-                        ci = html_lib.unescape(re.sub(r"<[^>]+>", "", ci)).strip() + "\n"
-                        co = re.sub(r'<div[^>]*class=["\']test-example-line[^"\']*["\'][^>]*>', '', raw_out)
-                        co = co.replace("</div>", "\n").replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n")
-                        co = html_lib.unescape(re.sub(r"<[^>]+>", "", co)).strip() + "\n"
-                        extracted_samples.append({"input": ci, "output": co})
+                if platform == "atcoder":
+                    extracted_samples = self._extract_atcoder_samples_from_html(raw_html)
+                elif platform == "codechef":
+                    extracted_samples = self._extract_codechef_samples_from_html(raw_html)
+                if not extracted_samples:
+                    inputs = re.findall(r'<div\s+class=["\']input["\'][^>]*>[\s\S]*?<pre[^>]*>([\s\S]*?)</pre>', raw_html, re.IGNORECASE)
+                    outputs = re.findall(r'<div\s+class=["\']output["\'][^>]*>[\s\S]*?<pre[^>]*>([\s\S]*?)</pre>', raw_html, re.IGNORECASE)
+                    if inputs and outputs and len(inputs) == len(outputs):
+                        for raw_in, raw_out in zip(inputs, outputs):
+                            ci = self._clean_pre_text(raw_in).strip() + "\n"
+                            co = self._clean_pre_text(raw_out).strip() + "\n"
+                            extracted_samples.append({"input": ci, "output": co})
 
-            doc_html = self.normalize_cf_statement_html(raw_html, title=payload.title or first_prob.name)
+            doc_html = self.normalize_cf_statement_html(
+                raw_html,
+                title=payload.title or first_prob.name,
+                platform=platform,
+            )
         elif raw_text:
-            doc_html, text_samples = self._raw_text_to_html_and_samples(payload.title or first_prob.name, raw_text)
+            doc_html, text_samples = self._raw_text_to_html_and_samples(
+                payload.title or first_prob.name,
+                raw_text,
+                platform=platform,
+            )
             if not extracted_samples:
                 extracted_samples = text_samples
         else:
