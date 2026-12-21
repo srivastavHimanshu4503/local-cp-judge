@@ -33,6 +33,14 @@ Thumbs.db
 ._*
 __MACOSX/
 
+# Test, Coverage & Lint Caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+
 # Large Extracted Contest Duplicates (reproducible from contests/*.zip via bootstrap_contests.py)
 /15oct-contest/
 local-cp-judge/workspaces/15oct-contest/

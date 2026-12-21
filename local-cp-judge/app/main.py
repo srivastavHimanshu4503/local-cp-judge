@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import functools
-import hashlib
 import hmac
 import io
 import json
@@ -24,9 +23,10 @@ import threading
 import time
 import uuid
 import zipfile
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Optional
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile, status
@@ -34,6 +34,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from app import __version__
 from app.auth import (
     AUTH_COOKIE_NAME,
     CSRF_COOKIE_NAME,
@@ -42,6 +43,8 @@ from app.auth import (
     LocalAuthManager,
     RateLimitExceededError,
 )
+from app.core.cleanup import cleanup_expired_guest_workspaces, cleanup_stale_build_scratch
+from app.routers.system import build_system_router
 from app.models import (
     AnalyticsDayBucket,
     AnalyticsLangRow,
@@ -60,7 +63,6 @@ from app.models import (
     ChecklistPayload,
     CodeResponse,
     CodeUpdateRequest,
-    CompileResult,
     ContestMeta,
     CustomRunRequest,
     CustomRunResult,
@@ -89,7 +91,6 @@ from app.models import (
     StressTestRequest,
     StressTestResult,
     SubmissionRecord,
-    SystemStatus,
     TestCaseInfo,
     UserStatePayload,
     Verdict,
@@ -135,6 +136,7 @@ from app.security_log import audit_security_event, configure_security_audit_logg
 BASE_DIR = Path(__file__).resolve().parent.parent
 WORKSPACES_ROOT = BASE_DIR / "workspaces"
 USER_WORKSPACES_ROOT = BASE_DIR / "user_workspaces"
+BUILD_ROOT = BASE_DIR / "build"
 AUTH_DATA_DIR = BASE_DIR / ".local_auth"
 TEMPLATES_DIR = BASE_DIR / "templates"
 STATIC_DIR = BASE_DIR / "static"
@@ -209,10 +211,62 @@ IMPORT_BOOKMARKLET_PATH = "/api/practice/import-from-url"
 _ENABLE_API_DOCS = os.environ.get("LOCALCP_ENABLE_DOCS") == "1"
 _logger = logging.getLogger("local_cp_judge.app")
 
+_SAFE_REQUEST_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+_TOOLCHAIN_CACHE_TTL_SEC = 30.0
+_toolchain_cache_lock = threading.Lock()
+_toolchain_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+_judge_semaphore: Optional[asyncio.Semaphore] = None
+_judge_semaphore_limit: int = 0
+
+
+def _get_judge_semaphore() -> asyncio.Semaphore:
+    """Lazily creates/updates the event-loop-bound execution semaphore from AppConfig."""
+    global _judge_semaphore, _judge_semaphore_limit
+    limit = max(1, int(load_config().max_concurrent_runs or 2))
+    if _judge_semaphore is None or _judge_semaphore_limit != limit:
+        _judge_semaphore = asyncio.Semaphore(limit)
+        _judge_semaphore_limit = limit
+    return _judge_semaphore
+
+
+def _get_cached_toolchains(cfg: AppConfig, *, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
+    now = time.monotonic()
+    with _toolchain_cache_lock:
+        cached = _toolchain_cache.get("data")
+        if not force_refresh and cached is not None and (now - float(_toolchain_cache.get("ts") or 0.0)) < _TOOLCHAIN_CACHE_TTL_SEC:
+            return cached
+    data = check_toolchains(cfg)
+    with _toolchain_cache_lock:
+        _toolchain_cache["ts"] = time.monotonic()
+        _toolchain_cache["data"] = data
+    return data
+
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    try:
+        purged = auth_manager.purge_expired_sessions()
+        if purged:
+            _logger.info("Purged %d expired auth session row(s) on startup.", purged)
+    except Exception:
+        _logger.exception("Failed to purge expired auth sessions during startup.")
+    try:
+        cleanup_stale_build_scratch(BUILD_ROOT, max_age_sec=24 * 3600)
+        cleanup_expired_guest_workspaces(USER_WORKSPACES_ROOT, max_age_days=30)
+    except Exception:
+        _logger.exception("Failed during startup temp/guest cleanup.")
+    _logger.info("Local CP Judge v%s started.", __version__)
+    try:
+        yield
+    finally:
+        _logger.info("Local CP Judge v%s shutting down cleanly.", __version__)
+
+
 app = FastAPI(
     title="Local CP Judge",
     description="Standalone Local CP Web Judge & Workspace Manager for DOMjudge/ICPC archives",
-    version="1.0.0",
+    version=__version__,
+    lifespan=_app_lifespan,
     docs_url="/docs" if _ENABLE_API_DOCS else None,
     redoc_url="/redoc" if _ENABLE_API_DOCS else None,
     openapi_url="/openapi.json" if _ENABLE_API_DOCS else None,
@@ -913,7 +967,22 @@ async def _dispatch_security_and_session(request: Request, call_next) -> Respons
 
 @app.middleware("http")
 async def security_and_session_middleware(request: Request, call_next):
+    raw_rid = (request.headers.get("X-Request-ID") or "").strip()
+    request_id = raw_rid if _SAFE_REQUEST_ID_RE.match(raw_rid) else uuid.uuid4().hex[:16]
+    request.state.request_id = request_id
+    t0 = time.perf_counter()
     response = await _dispatch_security_and_session(request, call_next)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    response.headers.setdefault("X-Request-ID", request_id)
+    if response.status_code >= 400 or elapsed_ms >= 2000.0:
+        _logger.info(
+            "http_req id=%s method=%s path=%s status=%d latency_ms=%.1f",
+            request_id,
+            request.method,
+            request.url.path,
+            response.status_code,
+            elapsed_ms,
+        )
     return _apply_security_headers(response)
 
 
@@ -1967,17 +2036,15 @@ def save_contest_checklist(
     return payload
 
 
-@app.get("/api/system/status", response_model=SystemStatus)
-def get_system_status() -> SystemStatus:
-    """Returns installed compiler toolchain versions, active workspace root, and OS name."""
-    cfg = load_config()
-    toolchains = check_toolchains(cfg)
-    return SystemStatus(
-        compilers=toolchains,
-        workspace_root=str(WORKSPACES_ROOT.resolve()),
-        os_name=os.name,
-        linked_practice_count=len(practice_registry.get_linked_paths()),
+app.include_router(
+    build_system_router(
+        load_config_fn=load_config,
+        get_cached_toolchains_fn=_get_cached_toolchains,
+        check_db_ready_fn=lambda: auth_manager.check_db_ready(),
+        get_workspaces_root_fn=lambda: WORKSPACES_ROOT,
+        get_linked_practice_count_fn=lambda: len(practice_registry.get_linked_paths()),
     )
+)
 
 
 @app.post("/api/contests/upload", response_model=ContestMeta)
@@ -2732,13 +2799,19 @@ def _render_plain_markdown_to_html(md_text: str, title: str = "Problem Statement
                 in_list = False
             continue
         if s.startswith("# "):
-            if in_list: out.append("</ul>"); in_list = False
+            if in_list:
+                out.append("</ul>")
+                in_list = False
             out.append(f"<h1>{html_lib.escape(s[2:].strip())}</h1>")
         elif s.startswith("## "):
-            if in_list: out.append("</ul>"); in_list = False
+            if in_list:
+                out.append("</ul>")
+                in_list = False
             out.append(f"<h2>{html_lib.escape(s[3:].strip())}</h2>")
         elif s.startswith("### "):
-            if in_list: out.append("</ul>"); in_list = False
+            if in_list:
+                out.append("</ul>")
+                in_list = False
             out.append(f"<h3>{html_lib.escape(s[4:].strip())}</h3>")
         elif s.startswith(("- ", "* ")):
             if not in_list:
@@ -2747,7 +2820,9 @@ def _render_plain_markdown_to_html(md_text: str, title: str = "Problem Statement
             item = re.sub(r"`([^`]+)`", lambda m: f"<code>{html_lib.escape(m.group(1))}</code>", html_lib.escape(s[2:].strip()))
             out.append(f"<li>{item}</li>")
         else:
-            if in_list: out.append("</ul>"); in_list = False
+            if in_list:
+                out.append("</ul>")
+                in_list = False
             para = re.sub(r"`([^`]+)`", lambda m: f"<code>{html_lib.escape(m.group(1))}</code>", html_lib.escape(s))
             para = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", para)
             out.append(f"<p>{para}</p>")
@@ -2959,7 +3034,13 @@ async def get_problem_statement(
             if prob.is_practice:
                 action_bar = practice_registry.render_practice_action_banner(contest, prob)
                 if re.search(r"<body[^>]*>", raw_html, re.IGNORECASE):
-                    raw_html = re.sub(r"(<body[^>]*>)", lambda m: m.group(1) + action_bar, raw_html, count=1, flags=re.IGNORECASE)
+                    raw_html = re.sub(
+                        r"(<body[^>]*>)",
+                        lambda m, bar=action_bar: m.group(1) + bar,
+                        raw_html,
+                        count=1,
+                        flags=re.IGNORECASE,
+                    )
                 else:
                     raw_html = action_bar + raw_html
             styled_html = _inject_obsidian_css(
@@ -3443,6 +3524,36 @@ async def stream_judge_execution(
     compare_mode: Optional[str] = None,
     float_tolerance: Optional[float] = None,
 ) -> AsyncGenerator[str, None]:
+    """Bounded concurrency wrapper around _stream_judge_execution_unlocked."""
+    sem = _get_judge_semaphore()
+    if sem.locked():
+        yield f"event: status\ndata: {json.dumps({'stage': 'queued', 'message': 'Waiting for an available judge slot...'})}\n\n"
+    async with sem:
+        async for frame in _stream_judge_execution_unlocked(
+            contest_id=contest_id,
+            problem_id=problem_id,
+            lang=lang,
+            suite=suite,
+            ref_submission=ref_submission,
+            fail_fast=fail_fast,
+            session_id=session_id,
+            compare_mode=compare_mode,
+            float_tolerance=float_tolerance,
+        ):
+            yield frame
+
+
+async def _stream_judge_execution_unlocked(
+    contest_id: str,
+    problem_id: str,
+    lang: str,
+    suite: str = "sample",
+    ref_submission: Optional[str] = None,
+    fail_fast: bool = False,
+    session_id: Optional[str] = None,
+    compare_mode: Optional[str] = None,
+    float_tolerance: Optional[float] = None,
+) -> AsyncGenerator[str, None]:
     """
     Async generator executing the test suite and yielding standard SSE frames:
     status -> compile_error (if CE) -> compile_success -> test_start/test_result -> summary.
@@ -3637,7 +3748,7 @@ async def stream_judge_execution(
                 loop.run_in_executor(pool, _build_test_runner(tc))
                 for tc in test_cases
             ]
-            for idx, task in enumerate(asyncio.as_completed(tasks)):
+            for task in asyncio.as_completed(tasks):
                 res = await task
                 if res.verdict == Verdict.AC.value:
                     passed_count += 1
@@ -3752,6 +3863,14 @@ async def judge_custom_input(
     session_id: Optional[str] = Depends(get_session_id),
 ) -> CustomRunResult:
     """Executes user code or reference submission against custom stdin text."""
+    async with _get_judge_semaphore():
+        return await _judge_custom_input_unlocked(payload, session_id)
+
+
+async def _judge_custom_input_unlocked(
+    payload: CustomRunRequest,
+    session_id: Optional[str] = None,
+) -> CustomRunResult:
     _enforce_text_byte_limit(payload.custom_input, MAX_CUSTOM_INPUT_BYTES, "Custom stdin input")
     contest, prob = get_contest_and_problem(payload.contest_id, payload.problem_id)
     problem_dir, workspace_dir, build_dir, _ = get_problem_dirs(
@@ -4201,7 +4320,7 @@ def _generate_stress_input(
             if iteration % 4 == 0:
                 return content + "\n"
 
-            lines = [l.strip() for l in content.splitlines() if l.strip()]
+            lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
 
             # Pattern A: Single line of text or single number
             if len(lines) == 1:
@@ -4271,7 +4390,7 @@ def _generate_stress_input(
                     return f"{new_n}\n" + "\n".join(rows) + "\n"
 
             # Pattern C: Two strings on separate lines (e.g. anagram check, subsequence)
-            if len(lines) == 2 and all(not l.isdigit() for l in lines):
+            if len(lines) == 2 and all(not ln.isdigit() for ln in lines):
                 chars = list(string.ascii_lowercase)
                 s1_len = random.randint(4, 12)
                 s1 = "".join(random.choices(chars[:6], k=s1_len))
@@ -4328,8 +4447,8 @@ def _generate_stress_input(
 
 def _compare_stress_outputs(actual_out: str, expected_out: str) -> tuple[bool, str]:
     """CRLF & trailing whitespace insensitive line comparison."""
-    act_lines = [l.rstrip("\r\n \t") for l in actual_out.splitlines()]
-    exp_lines = [l.rstrip("\r\n \t") for l in expected_out.splitlines()]
+    act_lines = [ln.rstrip("\r\n \t") for ln in actual_out.splitlines()]
+    exp_lines = [ln.rstrip("\r\n \t") for ln in expected_out.splitlines()]
 
     while act_lines and act_lines[-1] == "":
         act_lines.pop()
@@ -4405,6 +4524,17 @@ async def run_stress_test(
     problem_id: str,
     payload: StressTestRequest,
     session_id: Optional[str] = Depends(get_session_id),
+):
+    """Bounded concurrency wrapper around _run_stress_test_unlocked."""
+    async with _get_judge_semaphore():
+        return await _run_stress_test_unlocked(contest_id, problem_id, payload, session_id)
+
+
+async def _run_stress_test_unlocked(
+    contest_id: str,
+    problem_id: str,
+    payload: StressTestRequest,
+    session_id: Optional[str] = None,
 ):
     """
     Executes automated randomized differential testing with full-file comparison,

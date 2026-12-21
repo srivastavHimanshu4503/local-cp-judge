@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.cookiejar
 import json
+import logging
 import os
 import re
 import shutil
@@ -135,7 +136,7 @@ def run_suite() -> int:
     main_mod.USER_WORKSPACES_ROOT = test_ws_root
     main_mod.auth_manager = LocalAuthManager(test_ws_root, auth_data_dir=test_auth_dir)
 
-    if not any(r.path == "/api/_owasp_test_error" for r in main_mod.app.routes):
+    if not any(getattr(r, "path", None) == "/api/_owasp_test_error" for r in main_mod.app.routes):
         @main_mod.app.get("/api/_owasp_test_error")
         def _owasp_test_error_route():
             raise RuntimeError("INTERNAL_SECRET_TRACE_SHOULD_NOT_LEAK")
@@ -149,7 +150,7 @@ def run_suite() -> int:
     try:
         for _ in range(50):
             try:
-                sc, _, _ = _http_call(base_url, "/api/system/status")
+                sc, _, _ = _http_call(base_url, "/healthz")
                 if sc == 200:
                     break
             except Exception:
@@ -700,7 +701,13 @@ def run_suite() -> int:
             for docs_path in ("/docs", "/redoc", "/openapi.json"):
                 _require(_http_call(base_url, docs_path)[0] == 404, f"A05 docs endpoint {docs_path} exposed")
 
-        sc_err, body_err, err_hdrs = _http_call(base_url, "/api/_owasp_test_error")
+        _app_log = logging.getLogger("local_cp_judge.app")
+        _prev_level = _app_log.level
+        _app_log.setLevel(logging.CRITICAL)
+        try:
+            sc_err, body_err, err_hdrs = _http_call(base_url, "/api/_owasp_test_error")
+        finally:
+            _app_log.setLevel(_prev_level)
         _require(sc_err == 500, f"A05 error test status {sc_err}")
         _require("INTERNAL_SECRET_TRACE_SHOULD_NOT_LEAK" not in body_err, "A05 internal trace leaked in 500 response")
         _assert_security_headers(err_hdrs, "HTTP 500")

@@ -63,9 +63,28 @@ Outputs a clean self-contained archive under `dist/` containing source, offline 
 * **SM-2 Spaced-Repetition Review Queue:** Auto-enrolls Accepted problems and schedules review intervals (`Again` / `Hard` / `Good` / `Easy`) with recall notes persisted per user.
 * **Local CP Practice Folders (`LOCALCP_PRACTICE_DIRS` or UI Linker):** Read-only copy-on-edit support for Codeforces / CSES folders with `.cph` test cases, CSES statement scraping, Codeforces Bookmarklet/Paste importer, and CF handle verdict sync.
 
+## Operations, Configuration & Health Probes
+Edit `local-cp-judge/config.json` to customize runtime behavior:
+- `max_concurrent_runs` (default `2`, range `1–16`): caps simultaneous judge/custom/stress subprocess executions to prevent CPU thrashing.
+- `offline_mode` (default `false`): disables outbound HTTP requests to external judges.
+- `cpp_cmd`, `cpp_std`, `python_cmd`, `javac_cmd`, `java_cmd`: toolchain commands.
+
+Endpoints:
+- `GET /healthz` — lightweight liveness probe (zero subprocesses, returns version).
+- `GET /readyz` — readiness probe verifying SQLite auth DB, workspaces root, and cached Python toolchain (`503` when degraded).
+- `GET /api/system/status` — 30s TTL-cached toolchain report (pass `?refresh=true` to force re-scan).
+- Every response includes `X-Request-ID` for log correlation; security events write to `local-cp-judge/.local_auth/security_audit.log`.
+
+Startup automatically purges expired/revoked `auth_sessions` rows, removes stale `build/` scratch folders (`stress_*`, `int_*`, `chk_*`) older than 24h, and prunes abandoned anonymous guest dirs (`u_*`) older than 30 days (registered `usr_*` accounts and `linked_practice_folders.json` are never touched).
+
 ## Verification
 From `local-cp-judge/`:
 ```bash
+pip install -r requirements-dev.txt
+ruff check app tests
+pytest tests -m "not live" --cov=app --cov-report=term-missing
+node --check static/app.js
+python scripts/sync_vendor_assets.py --verify
 python test_security_owasp.py
 python test_api.py
 ```

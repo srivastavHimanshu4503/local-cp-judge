@@ -60,7 +60,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r local-cp-judge/requirements.lock
+          python -m pip install -r local-cp-judge/requirements-dev.txt
           python -m pip check
+
+      - name: Lint Python core & tests (ruff)
+        run: python -m ruff check local-cp-judge/app local-cp-judge/tests
 
       - name: Validate frontend JS syntax
         run: node --check local-cp-judge/static/app.js
@@ -74,6 +78,10 @@ jobs:
 
       - name: Bootstrap contest archives
         run: python bootstrap_contests.py
+
+      - name: Run offline unit & core ops pytest suite
+        working-directory: local-cp-judge
+        run: python -m pytest tests -m "not live" --cov=app --cov-report=term-missing
 
       - name: Run OWASP Top 10 security test suite
         working-directory: local-cp-judge

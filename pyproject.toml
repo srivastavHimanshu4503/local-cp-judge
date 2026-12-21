@@ -1,0 +1,41 @@
+[project]
+name = "local-cp-judge"
+version = "1.4.0"
+description = "Offline-first local competitive programming judge & workspace manager for DOMjudge/ICPC archives"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["local-cp-judge/tests"]
+addopts = "-q --strict-markers"
+markers = [
+    "live: tests that call external websites (codeforces.com, cses.fi, etc.)",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = [
+    "local-cp-judge/.venv",
+    "local-cp-judge/build",
+    "local-cp-judge/user_workspaces",
+    "local-cp-judge/workspaces",
+    "local-cp-judge/practice_cache",
+    "local-cp-judge/static/vendor",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = ["E501", "B008", "B904", "E402"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = false
+exclude = [
+    "local-cp-judge/\\.venv/",
+    "local-cp-judge/build/",
+    "local-cp-judge/user_workspaces/",
+    "local-cp-judge/workspaces/",
+]

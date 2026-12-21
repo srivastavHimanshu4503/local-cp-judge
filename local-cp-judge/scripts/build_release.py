@@ -28,6 +28,11 @@ _EXCLUDED_DIRS = frozenset({
     "checker",
     "sample_overrides",
     "custom_tests",
+    "tests",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    "htmlcov",
     "__MACOSX",
 })
 
@@ -208,7 +213,7 @@ def build_release(
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Build portable release archive for Local CP Judge.")
     parser.add_argument("--output-dir", type=Path, default=None, help="Output directory (default: repo root dist/).")
-    parser.add_argument("--version", default="portable", help="Release tag suffix.")
+    parser.add_argument("--version", default="1.4.0", help="Release tag suffix.")
     parser.add_argument("--format", choices=("zip", "tar.gz", "all"), default="zip")
     parser.add_argument("--dry-run", action="store_true", help="Inspect file manifest without writing archives.")
     args = parser.parse_args(argv)

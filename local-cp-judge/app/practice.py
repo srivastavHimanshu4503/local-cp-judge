@@ -966,7 +966,6 @@ class PracticeRegistry:
 
         # Extract constraints + markdown statement body
         constraints_m = re.search(r'(<ul\s+class="task-constraints">[\s\S]*?</ul>)', raw_html, re.IGNORECASE)
-        md_m = re.search(r'(<div\s+class="md">[\s\S]*?)<script|(<div\s+class="md">[\s\S]*?</div>\s*</div>)', raw_html, re.IGNORECASE)
         # Reliable extraction from <div class="md"> up to right before navigation/end script
         md_idx = raw_html.find('<div class="md">')
         if md_idx < 0:
@@ -1291,7 +1290,7 @@ class PracticeRegistry:
             re.IGNORECASE,
         )
         if ins and outs and len(ins) == len(outs):
-            for ri, ro in zip(ins, outs):
+            for ri, ro in zip(ins, outs, strict=True):
                 ci = self._clean_pre_text(ri)
                 co = self._clean_pre_text(ro)
                 if ci.strip():
@@ -1623,7 +1622,7 @@ class PracticeRegistry:
                     inputs = re.findall(r'<div\s+class=["\']input["\'][^>]*>[\s\S]*?<pre[^>]*>([\s\S]*?)</pre>', raw_html, re.IGNORECASE)
                     outputs = re.findall(r'<div\s+class=["\']output["\'][^>]*>[\s\S]*?<pre[^>]*>([\s\S]*?)</pre>', raw_html, re.IGNORECASE)
                     if inputs and outputs and len(inputs) == len(outputs):
-                        for raw_in, raw_out in zip(inputs, outputs):
+                        for raw_in, raw_out in zip(inputs, outputs, strict=True):
                             ci = self._clean_pre_text(raw_in).strip() + "\n"
                             co = self._clean_pre_text(raw_out).strip() + "\n"
                             extracted_samples.append({"input": ci, "output": co})

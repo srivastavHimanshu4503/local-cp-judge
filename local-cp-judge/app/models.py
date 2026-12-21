@@ -425,6 +425,8 @@ class AppConfig(BaseModel):
     max_preview_bytes: int = Field(default=500, description="Maximum bytes for input/output previews")
     default_time_limit_sec: float = Field(default=2.0, description="Fallback time limit if omitted in contest archive")
     default_memory_limit_mb: int = Field(default=1024, description="Fallback memory limit if omitted in archive")
+    max_concurrent_runs: int = Field(default=2, ge=1, le=16, description="Max simultaneous judge/stress/custom executions")
+    offline_mode: bool = Field(default=False, description="When true, disables outbound HTTP calls to external judges")
 
 
 class LinkedPracticeFolderItem(BaseModel):

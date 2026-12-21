@@ -14,7 +14,9 @@ function getOrCreateSessionId() {
   let sid = null;
   try {
     sid = localStorage.getItem(KEY);
-  } catch (e) {}
+  } catch (e) {
+    console.debug("localStorage unavailable when reading session id:", e);
+  }
 
   if (isInvalidClientSessionId(sid)) {
     // Try to get existing session from document.cookie as backup
@@ -29,13 +31,17 @@ function getOrCreateSessionId() {
     }
     try {
       localStorage.setItem(KEY, sid);
-    } catch (e) {}
+    } catch (e) {
+      console.debug("localStorage unavailable when persisting session id:", e);
+    }
   }
 
   // Ensure cookie is always synchronized for persistence across reloads/resets
   try {
     document.cookie = `cp_session_id=${sid}; path=/; max-age=31536000; SameSite=Lax`;
-  } catch (e) {}
+  } catch (e) {
+    console.debug("Cookie sync failed:", e);
+  }
 
   return sid;
 }
@@ -48,7 +54,9 @@ function setVerifiedGuestSessionId(newSid) {
   try {
     localStorage.setItem("localcp_session_id", newSid);
     document.cookie = `cp_session_id=${newSid}; path=/; max-age=31536000; SameSite=Lax`;
-  } catch (e) {}
+  } catch (e) {
+    console.debug("Failed to persist verified guest session:", e);
+  }
 }
 
 function getActiveScopeKey() {
@@ -84,7 +92,9 @@ window.fetch = async function (input, init = {}) {
         try {
           await _origFetch("/api/session");
           csrf = getCookieValue("cp_csrf_token");
-        } catch (e) {}
+        } catch (e) {
+          console.debug("CSRF bootstrap skipped:", e);
+        }
       }
       if (csrf) {
         headers.set("X-CSRF-Token", csrf);
@@ -93,6 +103,34 @@ window.fetch = async function (input, init = {}) {
     init = { ...init, headers };
   }
   return _origFetch(input, init);
+};
+
+// Shared JSON API helper with AbortController timeout and structured error detail.
+window.apiFetch = async function apiFetch(url, options = {}) {
+  const timeoutMs = Number(options.timeoutMs || 20000);
+  const controller = options.signal ? null : new AbortController();
+  const timerId = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  const fetchOpts = { ...options };
+  delete fetchOpts.timeoutMs;
+  if (controller) fetchOpts.signal = controller.signal;
+  try {
+    const res = await fetch(url, fetchOpts);
+    let data = null;
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    if (contentType.includes("application/json")) {
+      data = await res.json().catch(() => null);
+    }
+    if (!res.ok) {
+      const err = new Error((data && data.detail) || `HTTP ${res.status} on ${url}`);
+      err.status = res.status;
+      err.detail = (data && data.detail) || "";
+      err.data = data;
+      throw err;
+    }
+    return data;
+  } finally {
+    if (timerId !== null) clearTimeout(timerId);
+  }
 };
 
 const state = {

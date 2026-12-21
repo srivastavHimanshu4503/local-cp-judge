@@ -951,3 +951,25 @@ class LocalAuthManager:
             except Exception:
                 pass
         return {"accepted_problems": accepted_probs, "submissions_count": sub_count}
+
+    def check_db_ready(self) -> bool:
+        """Lightweight SQLite readiness probe for /readyz."""
+        try:
+            with _DB_LOCK:
+                with self._connect() as conn:
+                    conn.execute("SELECT 1").fetchone()
+            return True
+        except Exception:
+            return False
+
+    def purge_expired_sessions(self, now_ts: Optional[int] = None) -> int:
+        """Deletes expired or revoked auth_sessions rows. Returns number of rows removed."""
+        cutoff = int(time.time()) if now_ts is None else int(now_ts)
+        with _DB_LOCK:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "DELETE FROM auth_sessions WHERE expires_at <= ? OR revoked_at IS NOT NULL",
+                    (cutoff,),
+                )
+                conn.commit()
+                return int(cur.rowcount or 0)

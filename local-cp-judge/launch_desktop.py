@@ -47,9 +47,9 @@ def select_listen_port(preferred_port: int = 8080, *, host: str = "127.0.0.1", s
 
 
 def wait_for_server(base_url: str, *, proc: Optional[subprocess.Popen] = None, timeout_sec: float = 30.0) -> bool:
-    """Polls /api/system/status until the FastAPI backend is ready or proc exits."""
+    """Polls /healthz until the FastAPI backend is ready or proc exits."""
     deadline = time.monotonic() + timeout_sec
-    status_url = f"{base_url.rstrip('/')}/api/system/status"
+    status_url = f"{base_url.rstrip('/')}/healthz"
     while time.monotonic() < deadline:
         if proc is not None and proc.poll() is not None:
             return False
