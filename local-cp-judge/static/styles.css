@@ -5781,6 +5781,57 @@ html[data-landing="1"] .landing-view {
   color: #34D399;
 }
 
+.lc-transcript-box {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface-subtle);
+  color: var(--text-primary);
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.transcript-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.transcript-dir {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.transcript-dir-int {
+  background-color: rgba(56, 189, 248, 0.14);
+  color: #0284c7;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+.transcript-dir-sol {
+  background-color: rgba(52, 211, 153, 0.14);
+  color: #059669;
+  border: 1px solid rgba(52, 211, 153, 0.35);
+}
+
+.transcript-trunc {
+  color: var(--text-muted);
+  font-style: italic;
+  font-size: 11px;
+  margin-top: 4px;
+}
+
 .review-queue-section {
   grid-column: 1 / -1;
   display: flex;

@@ -422,6 +422,12 @@ def parse_single_problem(problem_dir: Path, templates_dir: Path) -> ProblemMeta:
                         except (ValueError, TypeError):
                             memory_limit_mb = 1024
 
+                    raw_validation = str(ydata.get("validation") or "").strip().lower()
+                    if "interactive" in raw_validation:
+                        validation_mode = "interactive"
+                    elif raw_validation == "custom":
+                        validation_mode = "custom"
+
                     raw_flags = ydata.get("validator_flags")
                     if isinstance(raw_flags, list):
                         flag_tokens = [str(x).strip() for x in raw_flags if str(x).strip()]

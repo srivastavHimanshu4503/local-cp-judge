@@ -20,9 +20,10 @@ if str(APP_ROOT) not in sys.path:
 import launch_desktop  # noqa: E402
 from app.comparator import compare_outputs_tokens  # noqa: E402
 from app.main import TEMPLATES_DIR, USER_WORKSPACES_ROOT, WORKSPACES_ROOT  # noqa: E402
+from app.models import TestCaseInfo  # noqa: E402
 from app.parser import parse_contest_dir  # noqa: E402
 from app.practice import PracticeRegistry  # noqa: E402
-from app.runner import _resolve_python_command, check_toolchains, kill_process_tree, run_custom_checker  # noqa: E402
+from app.runner import _resolve_python_command, check_toolchains, kill_process_tree, run_custom_checker, run_interactive_test  # noqa: E402
 from scripts.build_release import build_release  # noqa: E402
 
 
@@ -827,6 +828,181 @@ def main() -> int:
             _, cc_txt_samples = imp_reg._raw_text_to_html_and_samples("Apples", cc_text, platform="codechef")
             assert cc_txt_samples == [{"input": "2\n3 4\n", "output": "7\n"}], f"Unexpected CodeChef text samples: {cc_txt_samples}"
         print("Verified v1.2 AtCoder & CodeChef HTML/text statement & sample parsers!")
+
+        # Verify v1.3 Interactive Problem Support (parser, runner AC/WA/DOMjudge/TLE/truncation, API mode isolation)
+        with tempfile.TemporaryDirectory(prefix="v13_int_tmp_") as int_tmp:
+            int_root = Path(int_tmp)
+            py_exe = _resolve_python_command("python")
+
+            # 1) problem.yaml validation: custom interactive parsing (read-only bundled validator)
+            ic_dir = int_root / "ic-contest"
+            ic_prob = ic_dir / "A-guess"
+            (ic_prob / "data" / "sample").mkdir(parents=True, exist_ok=True)
+            (ic_prob / "output_validators").mkdir(parents=True, exist_ok=True)
+            (ic_prob / "domjudge-problem.ini").write_text("probid = A\nname = Guess\ntimelimit = 2\n", encoding="utf-8")
+            (ic_prob / "problem.yaml").write_text("name: Guess\nvalidation: custom interactive\n", encoding="utf-8")
+            (ic_prob / "data" / "sample" / "1.in").write_text("73\n", encoding="utf-8")
+            (ic_prob / "data" / "sample" / "1.ans").write_text("73\n", encoding="utf-8")
+            (ic_prob / "output_validators" / "interactor.py").write_text("print(1)\n", encoding="utf-8")
+            parsed_ic = parse_contest_dir(ic_dir, TEMPLATES_DIR, contest_id="ic-contest", contest_title="IC Test")
+            assert parsed_ic.problems[0].validation_mode == "interactive", parsed_ic.problems[0].validation_mode
+            assert parsed_ic.problems[0].has_bundled_validator is True
+
+            build_dir = int_root / "build"
+            tc = TestCaseInfo(
+                name="sample/1",
+                suite="sample",
+                in_path=str((ic_prob / "data" / "sample" / "1.in").resolve()),
+                ans_path=str((ic_prob / "data" / "sample" / "1.ans").resolve()),
+            )
+            int_script = int_root / "interactor.py"
+            int_script.write_text(
+                "import sys\nfrom pathlib import Path\n"
+                "secret = int(Path(sys.argv[1]).read_text().strip())\n"
+                "print(100, flush=True)\n"
+                "for _ in range(20):\n"
+                "    line = sys.stdin.readline()\n"
+                "    if not line: break\n"
+                "    op, x = line.split()[0], int(line.split()[1])\n"
+                "    if op == '!':\n"
+                "        if x == secret: sys.exit(0)\n"
+                "        sys.stderr.write(f'Wrong guess {x} != {secret}\\n')\n"
+                "        sys.exit(1)\n"
+                "    print('<' if x < secret else ('>' if x > secret else '='), flush=True)\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            sol_ac = int_root / "sol_ac.py"
+            sol_ac.write_text(
+                "import sys\n"
+                "n = int(sys.stdin.readline())\n"
+                "lo, hi = 1, n\n"
+                "while lo <= hi:\n"
+                "    mid = (lo + hi) // 2\n"
+                "    print(f'? {mid}', flush=True)\n"
+                "    r = sys.stdin.readline().strip()\n"
+                "    if r == '=':\n"
+                "        print(f'! {mid}', flush=True)\n"
+                "        break\n"
+                "    elif r == '<': lo = mid + 1\n"
+                "    else: hi = mid - 1\n",
+                encoding="utf-8",
+            )
+            res_ac = run_interactive_test([py_exe, "-u", str(sol_ac)], [py_exe, "-u", str(int_script)], tc, build_dir, time_limit_sec=2.0)
+            assert res_ac.verdict == "AC", f"Expected interactive AC, got {res_ac.verdict}: {res_ac.diff_message}"
+            assert "[I->S] 100" in res_ac.interaction_transcript and "[S->I] ! 73" in res_ac.interaction_transcript
+
+            # 2) DOMjudge interactive AC (exit 42 + judgemessage.txt)
+            dom_int = int_root / "dom_int.py"
+            dom_int.write_text(
+                "import sys\nfrom pathlib import Path\n"
+                "print('ping', flush=True)\n"
+                "msg = sys.stdin.readline().strip()\n"
+                "fb = Path(sys.argv[3])\n"
+                "if msg == 'pong':\n"
+                "    (fb / 'judgemessage.txt').write_text('Perfect ping-pong!', encoding='utf-8')\n"
+                "    sys.exit(42)\n"
+                "(fb / 'judgemessage.txt').write_text('Bad reply', encoding='utf-8')\n"
+                "sys.exit(43)\n",
+                encoding="utf-8",
+            )
+            dom_sol = int_root / "dom_sol.py"
+            dom_sol.write_text("import sys\nif sys.stdin.readline().strip() == 'ping': print('pong', flush=True)\n", encoding="utf-8")
+            res_dom = run_interactive_test(
+                [py_exe, "-u", str(dom_sol)], [py_exe, "-u", str(dom_int)], tc, build_dir, convention="domjudge", time_limit_sec=2.0
+            )
+            assert res_dom.verdict == "AC" and "Perfect ping-pong!" in res_dom.diff_message, f"DOMjudge interactive failed: {res_dom}"
+
+            # 3) WA precedence over BrokenPipeError in solution
+            sol_wa = int_root / "sol_wa.py"
+            sol_wa.write_text(
+                "import sys, time\n"
+                "sys.stdin.readline()\n"
+                "print('! 1', flush=True)\n"
+                "time.sleep(0.15)\n"
+                "print('extra', flush=True)\n",
+                encoding="utf-8",
+            )
+            res_wa = run_interactive_test([py_exe, "-u", str(sol_wa)], [py_exe, "-u", str(int_script)], tc, build_dir, time_limit_sec=2.0)
+            assert res_wa.verdict == "WA" and "Wrong guess 1 != 73" in res_wa.diff_message, f"Expected WA (not RE), got {res_wa}"
+
+            # 4) Deadlock / idleness TLE
+            sol_hang = int_root / "sol_hang.py"
+            sol_hang.write_text("import sys\nsys.stdin.readline()\nsys.stdin.readline()\n", encoding="utf-8")
+            res_tle = run_interactive_test([py_exe, "-u", str(sol_hang)], [py_exe, "-u", str(int_script)], tc, build_dir, time_limit_sec=0.8)
+            assert res_tle.verdict == "TLE", f"Expected TLE on deadlock, got {res_tle}"
+
+            # 5) Transcript truncation cap (> 200 turns)
+            noisy_int = int_root / "noisy_int.py"
+            noisy_int.write_text("for i in range(260): print(f'msg-{i}', flush=True)\n", encoding="utf-8")
+            quiet_sol = int_root / "quiet_sol.py"
+            quiet_sol.write_text("import sys\nfor _ in sys.stdin: pass\n", encoding="utf-8")
+            res_trunc = run_interactive_test([py_exe, "-u", str(quiet_sol)], [py_exe, "-u", str(noisy_int)], tc, build_dir, time_limit_sec=3.0)
+            assert res_trunc.verdict == "AC" and "truncated" in res_trunc.interaction_transcript, f"Expected truncated transcript, got len={len(res_trunc.interaction_transcript)}"
+
+        # 6) API mode isolation: saving interactor does NOT overwrite saved checker
+        api_cid, api_pid = "10sep-contest", "A-rabbit-frog-1"
+        sc_pchk, _ = _request_json(
+            base_url,
+            f"/api/problems/{api_cid}/{api_pid}/checker",
+            method="PUT",
+            payload={"mode": "checker", "lang": "python", "convention": "standard", "enabled": False, "code": "# saved-checker\n"},
+            headers={"X-Session-Id": sid},
+        )
+        assert sc_pchk == 200
+        sc_pint, _ = _request_json(
+            base_url,
+            f"/api/problems/{api_cid}/{api_pid}/checker",
+            method="PUT",
+            payload={
+                "mode": "interactive",
+                "lang": "python",
+                "convention": "standard",
+                "enabled": True,
+                "code": (
+                    "# saved-interactor\n"
+                    "import sys\n"
+                    "print('hello', flush=True)\n"
+                    "reply = sys.stdin.readline().strip()\n"
+                    "sys.exit(0 if reply == 'world' else 1)\n"
+                ),
+            },
+            headers={"X-Session-Id": sid},
+        )
+        assert sc_pint == 200
+        sc_gi, _, body_gi = _get(base_url, f"/api/problems/{api_cid}/{api_pid}/checker?mode=interactive", headers={"X-Session-Id": sid})
+        gi_json = json.loads(body_gi.decode("utf-8"))
+        assert sc_gi == 200 and gi_json["mode"] == "interactive" and gi_json["enabled"] is True and "# saved-interactor" in gi_json["code"]
+        sc_gc, _, body_gc = _get(base_url, f"/api/problems/{api_cid}/{api_pid}/checker?mode=checker", headers={"X-Session-Id": sid})
+        gc_json = json.loads(body_gc.decode("utf-8"))
+        assert sc_gc == 200 and gc_json["mode"] == "checker" and gc_json["enabled"] is False and "# saved-checker" in gc_json["code"]
+
+        # 7) End-to-end SSE /api/judge/run-stream interactive run emits transcript + AC
+        sc_code, _ = _request_json(
+            base_url,
+            f"/api/problems/{api_cid}/{api_pid}/code",
+            method="PUT",
+            payload={"lang": "python", "code": "import sys\nif sys.stdin.readline().strip() == 'hello': print('world', flush=True)\n"},
+            headers={"X-Session-Id": sid},
+        )
+        assert sc_code == 200
+        sse_req = urllib.request.Request(
+            base_url + "/api/judge/run-stream",
+            data=json.dumps({
+                "contest_id": api_cid,
+                "problem_id": api_pid,
+                "lang": "python",
+                "suite": "sample",
+                "compare_mode": "interactive",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Session-Id": sid},
+            method="POST",
+        )
+        with urllib.request.urlopen(sse_req, timeout=30) as sse_resp:
+            sse_body = sse_resp.read().decode("utf-8", errors="replace")
+        assert '"overall_verdict": "AC"' in sse_body or '"overall_verdict":"AC"' in sse_body, sse_body[:600]
+        assert "[I->S] hello" in sse_body and "[S->I] world" in sse_body, sse_body[:600]
+        print("Verified v1.3 Interactive Problem Support (parser, AC/DOMjudge/WA/TLE/truncation, API mode isolation, SSE)!")
 
         print("ALL ENDPOINTS RETURNED 200 OK CLEANLY!")
         return 0

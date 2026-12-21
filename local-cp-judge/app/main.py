@@ -106,6 +106,7 @@ from app.runner import (
     compile_source,
     load_config,
     run_custom_input,
+    run_interactive_test,
     run_single_test,
 )
 from app.sanitizer import (
@@ -494,9 +495,21 @@ _CHECKER_LANG_FILENAMES = {
     "java": "Checker.java",
     "cpp": "checker.cpp",
 }
+_INTERACTOR_LANG_FILENAMES = {
+    "python": "interactor.py",
+    "java": "Interactor.java",
+    "cpp": "interactor.cpp",
+}
+_CHECKER_MODES = frozenset({"checker", "interactive"})
 _CHECKER_CONVENTIONS = frozenset({"standard", "domjudge"})
-_ALLOWED_COMPARE_MODES = frozenset({"auto", "exact", "tokens", "float", "float_1e6", "float_1e9", "custom"})
+_ALLOWED_COMPARE_MODES = frozenset({"auto", "exact", "tokens", "float", "float_1e6", "float_1e9", "custom", "interactive"})
 _MAX_BUNDLED_VALIDATOR_READ_BYTES = 256 * 1024
+
+
+def _get_checker_filename(lang: str, mode: str) -> str:
+    table = _INTERACTOR_LANG_FILENAMES if mode == "interactive" else _CHECKER_LANG_FILENAMES
+    default_name = "interactor.py" if mode == "interactive" else "checker.py"
+    return table.get(lang, default_name)
 
 
 def _get_checker_dir(
@@ -525,7 +538,7 @@ def _get_checker_dir(
 
 def _load_checker_meta(checker_dir: Path) -> dict[str, Any]:
     meta_path = checker_dir / "checker_meta.json"
-    default_meta = {"enabled": False, "lang": "python", "convention": "standard"}
+    default_meta = {"enabled": False, "lang": "python", "convention": "standard", "mode": "checker"}
     if not meta_path.exists() or not meta_path.is_file():
         return default_meta
     try:
@@ -538,22 +551,28 @@ def _load_checker_meta(checker_dir: Path) -> dict[str, Any]:
         conv = str(raw.get("convention", "standard")).lower().strip()
         if conv not in _CHECKER_CONVENTIONS:
             conv = "standard"
+        mode = str(raw.get("mode", "checker")).lower().strip()
+        if mode not in _CHECKER_MODES:
+            mode = "checker"
         return {
             "enabled": bool(raw.get("enabled", False)),
             "lang": lang,
             "convention": conv,
+            "mode": mode,
         }
     except Exception:
         return default_meta
 
 
-def _save_checker_meta(checker_dir: Path, *, enabled: bool, lang: str, convention: str) -> None:
+def _save_checker_meta(checker_dir: Path, *, enabled: bool, lang: str, convention: str, mode: str = "checker") -> None:
     meta_path = checker_dir / "checker_meta.json"
     tmp_path = checker_dir / f".checker_meta.{uuid.uuid4().hex[:8]}.tmp"
+    safe_mode = mode if mode in _CHECKER_MODES else "checker"
     payload = {
         "enabled": bool(enabled),
         "lang": lang,
         "convention": convention,
+        "mode": safe_mode,
     }
     try:
         tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -634,6 +653,8 @@ def _resolve_compare_settings(
             )
         explicit_tol = float(float_tolerance)
 
+    if mode == "interactive":
+        return "interactive", None, None, prob.case_sensitive, checker_meta
     if mode == "custom":
         return "custom", None, None, prob.case_sensitive, checker_meta
     if mode == "exact":
@@ -651,10 +672,11 @@ def _resolve_compare_settings(
 
     # mode == "auto"
     if checker_meta.get("enabled"):
+        chk_mode = checker_meta.get("mode", "checker")
         chk_lang = checker_meta.get("lang", "python")
-        chk_file = checker_dir / _CHECKER_LANG_FILENAMES.get(chk_lang, "checker.py")
+        chk_file = checker_dir / _get_checker_filename(chk_lang, chk_mode)
         if chk_file.exists() and chk_file.is_file():
-            return "custom", None, None, prob.case_sensitive, checker_meta
+            return ("interactive" if chk_mode == "interactive" else "custom"), None, None, prob.case_sensitive, checker_meta
 
     if prob.validation_mode == "float":
         abs_t = explicit_tol if explicit_tol is not None else prob.float_abs_tol
@@ -2961,23 +2983,39 @@ def update_problem_code(
 def get_problem_checker(
     contest_id: str,
     problem_id: str,
+    mode: Optional[str] = Query(default=None),
+    lang: Optional[str] = Query(default=None),
     session_id: Optional[str] = Depends(get_session_id),
 ) -> CheckerConfigResponse:
-    """Returns isolated user custom checker settings plus read-only archive validator previews."""
+    """Returns isolated user custom checker / interactor settings plus read-only archive validator previews."""
     _, prob = get_contest_and_problem(contest_id, problem_id)
     problem_dir = _get_shared_problem_dir(contest_id, prob)
     checker_dir = _get_checker_dir(contest_id, prob.problem_id, session_id, prob=prob)
     meta = _load_checker_meta(checker_dir)
-    lang_key = meta["lang"]
-    src_path = checker_dir / _CHECKER_LANG_FILENAMES[lang_key]
+    if mode is not None:
+        req_mode = mode.strip().lower()
+        if req_mode not in _CHECKER_MODES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Unsupported checker mode. Supported: 'checker', 'interactive'.",
+            )
+        eff_mode = req_mode
+    else:
+        eff_mode = meta.get("mode", "checker")
+    if lang is not None:
+        lang_key = _resolve_supported_lang(lang)
+    else:
+        lang_key = meta["lang"]
+    src_path = checker_dir / _get_checker_filename(lang_key, eff_mode)
     code = ""
     if src_path.exists() and src_path.is_file():
         code = src_path.read_text(encoding="utf-8", errors="replace")
     bundled = _read_bundled_validators(problem_dir, prob)
     return CheckerConfigResponse(
+        mode=eff_mode,
         lang=lang_key,
         code=code,
-        enabled=bool(meta["enabled"]),
+        enabled=bool(meta["enabled"]) and (eff_mode == meta.get("mode", "checker")),
         convention=meta["convention"],
         bundled_files=bundled,
     )
@@ -2990,12 +3028,18 @@ def update_problem_checker(
     payload: CheckerUpdateRequest,
     session_id: Optional[str] = Depends(get_session_id),
 ) -> CheckerConfigResponse:
-    """Persists a user-authored/approved custom checker inside the user's isolated directory."""
+    """Persists a user-authored/approved custom checker or interactor inside the user's isolated directory."""
     _enforce_text_byte_limit(payload.code, MAX_CODE_BYTES, "Checker code")
     _, prob = get_contest_and_problem(contest_id, problem_id)
     problem_dir = _get_shared_problem_dir(contest_id, prob)
     checker_dir = _get_checker_dir(contest_id, prob.problem_id, session_id, prob=prob)
 
+    mode = (payload.mode or "checker").strip().lower()
+    if mode not in _CHECKER_MODES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported checker mode. Supported: 'checker', 'interactive'.",
+        )
     lang_key = _resolve_supported_lang(payload.lang)
     convention = (payload.convention or "standard").strip().lower()
     if convention not in _CHECKER_CONVENTIONS:
@@ -3004,24 +3048,26 @@ def update_problem_checker(
             detail="Unsupported checker convention. Supported: 'standard', 'domjudge'.",
         )
     if payload.enabled and not (payload.code or "").strip():
+        label = "interactor" if mode == "interactive" else "custom checker"
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot enable an empty custom checker script.",
+            detail=f"Cannot enable an empty {label} script.",
         )
 
-    src_path = checker_dir / _CHECKER_LANG_FILENAMES[lang_key]
+    src_path = checker_dir / _get_checker_filename(lang_key, mode)
     src_path.write_text(payload.code or "", encoding="utf-8", errors="replace")
-    _save_checker_meta(checker_dir, enabled=bool(payload.enabled), lang=lang_key, convention=convention)
+    _save_checker_meta(checker_dir, enabled=bool(payload.enabled), lang=lang_key, convention=convention, mode=mode)
 
     audit_security_event(
         "custom_checker_updated",
         severity="info",
-        detail=f"Updated custom checker ({lang_key}, convention={convention}, enabled={bool(payload.enabled)}).",
+        detail=f"Updated {mode} ({lang_key}, convention={convention}, enabled={bool(payload.enabled)}).",
         extra={"contest_id": contest_id, "problem_id": prob.problem_id},
     )
 
     bundled = _read_bundled_validators(problem_dir, prob)
     return CheckerConfigResponse(
+        mode=mode,
         lang=lang_key,
         code=payload.code or "",
         enabled=bool(payload.enabled),
@@ -3241,14 +3287,22 @@ async def stream_judge_execution(
     checker_convention = checker_meta.get("convention", "standard")
     checker_build_dir: Optional[Path] = None
 
-    if eff_compare_mode == "custom":
+    if eff_compare_mode in ("custom", "interactive"):
+        is_interactive = eff_compare_mode == "interactive"
         chk_lang = checker_meta.get("lang", "python")
-        chk_src = checker_dir / _CHECKER_LANG_FILENAMES.get(chk_lang, "checker.py")
+        chk_mode = "interactive" if is_interactive else "checker"
+        chk_src = checker_dir / _get_checker_filename(chk_lang, chk_mode)
         if not chk_src.exists() or not chk_src.is_file() or not chk_src.read_text(encoding="utf-8", errors="replace").strip():
-            yield f"event: compile_error\ndata: {json.dumps({'verdict': 'CE', 'error': 'Custom checker mode selected, but no checker source code is saved.'})}\n\n"
+            msg = (
+                "Interactive mode selected, but no interactor source code is saved."
+                if is_interactive
+                else "Custom checker mode selected, but no checker source code is saved."
+            )
+            yield f"event: compile_error\ndata: {json.dumps({'verdict': 'CE', 'error': msg})}\n\n"
             return
 
-        yield f"event: status\ndata: {json.dumps({'stage': 'compiling', 'message': f'Compiling {chk_lang} custom checker...'})}\n\n"
+        role_label = "interactor" if is_interactive else "custom checker"
+        yield f"event: status\ndata: {json.dumps({'stage': 'compiling', 'message': f'Compiling {chk_lang} {role_label}...'})}\n\n"
         checker_build_dir = build_dir / "checker_build"
         chk_compile = await asyncio.to_thread(
             compile_source,
@@ -3259,7 +3313,8 @@ async def stream_judge_execution(
             cfg,
         )
         if not chk_compile.success:
-            err_msg = f"Custom Checker Compilation Error:\n{chk_compile.error}"
+            title = "Interactor Compilation Error" if is_interactive else "Custom Checker Compilation Error"
+            err_msg = f"{title}:\n{chk_compile.error}"
             yield f"event: compile_error\ndata: {json.dumps({'verdict': 'CE', 'error': err_msg, 'compile_time_ms': chk_compile.compile_time_ms})}\n\n"
             return
         checker_cmd = chk_compile.run_cmd
@@ -3286,6 +3341,19 @@ async def stream_judge_execution(
     recorded_results: list[dict] = []
 
     def _build_test_runner(tc):
+        if eff_compare_mode == "interactive" and checker_cmd:
+            return functools.partial(
+                run_interactive_test,
+                compile_res.run_cmd,
+                checker_cmd,
+                tc,
+                build_dir,
+                convention=checker_convention,
+                time_limit_sec=prob.time_limit_sec,
+                memory_limit_mb=prob.memory_limit_mb,
+                max_preview_bytes=cfg.max_preview_bytes,
+                interactor_build_dir=checker_build_dir,
+            )
         return functools.partial(
             run_single_test,
             compile_res.run_cmd,
@@ -3303,8 +3371,9 @@ async def stream_judge_execution(
             checker_build_dir=checker_build_dir,
         )
 
-    # 5. Stream test case execution (Parallel or Fail-Fast)
-    if not fail_fast and len(test_cases) > 4:
+    # 5. Stream test case execution (Parallel or Sequential / Fail-Fast)
+    # Interactive problems run sequentially to avoid pipe/CPU contention triggering false idleness TLEs.
+    if not fail_fast and len(test_cases) > 4 and eff_compare_mode != "interactive":
         # High-performance parallel worker pool across CPU cores
         workers = min(os.cpu_count() or 4, 8)
         loop = asyncio.get_running_loop()

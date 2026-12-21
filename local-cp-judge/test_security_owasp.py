@@ -354,6 +354,23 @@ def run_suite() -> int:
             sc_cb == 200 and not chk_b_obj.get("enabled") and "user-a-secret-checker" not in body_cb,
             "A01 user A custom checker leaked to user B",
         )
+        _require(
+            _http_call(
+                base_url,
+                f"/api/problems/{cid}/{pid}/checker",
+                method="PUT",
+                payload={"mode": "interactive", "lang": "python", "convention": "standard", "enabled": True, "code": "# user-a-secret-interactor\nimport sys\nsys.exit(0)\n"},
+                headers={"X-CSRF-Token": csrf_a},
+                opener=opener_a,
+            )[0] == 200,
+            "A01 user A interactor save failed",
+        )
+        sc_ib, body_ib, _ = _http_call(base_url, f"/api/problems/{cid}/{pid}/checker?mode=interactive", opener=opener_b)
+        int_b_obj = json.loads(body_ib)
+        _require(
+            sc_ib == 200 and not int_b_obj.get("enabled") and "user-a-secret-interactor" not in body_ib,
+            "A01 user A interactor leaked to user B",
+        )
 
         # Cross-user analytics isolation check
         user_a_hist_dir = test_ws_root / user_a_id / cid / pid
@@ -451,6 +468,7 @@ def run_suite() -> int:
         (evil_prob / "data" / "sample").mkdir(parents=True, exist_ok=True)
         (evil_prob / "output_validators").mkdir(parents=True, exist_ok=True)
         (evil_prob / "domjudge-problem.ini").write_text("probid = A\nname = EvilCheck\ntimelimit = 5\n", encoding="utf-8")
+        (evil_prob / "problem.yaml").write_text("name: EvilCheck\nvalidation: custom interactive\n", encoding="utf-8")
         (evil_prob / "data" / "sample" / "1.in").write_text("1\n", encoding="utf-8")
         (evil_prob / "data" / "sample" / "1.ans").write_text("1\n", encoding="utf-8")
         pwned_marker = tmp_root / "validator_rce_marker.txt"
@@ -492,6 +510,15 @@ def run_suite() -> int:
                 "/api/judge/run-stream",
                 method="POST",
                 payload={"contest_id": "sec-val-contest", "problem_id": "A-evil", "lang": "python", "suite": "sample", "compare_mode": "custom"},
+                headers={"X-CSRF-Token": csrf_a},
+                opener=opener_a,
+                timeout=30,
+            )
+            _http_call(
+                base_url,
+                "/api/judge/run-stream",
+                method="POST",
+                payload={"contest_id": "sec-val-contest", "problem_id": "A-evil", "lang": "python", "suite": "sample", "compare_mode": "interactive"},
                 headers={"X-CSRF-Token": csrf_a},
                 opener=opener_a,
                 timeout=30,

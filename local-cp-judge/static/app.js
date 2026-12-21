@@ -524,11 +524,15 @@ const elements = {
   lcDiagGroup: document.getElementById("lc-diag-group"),
   lcDiagLabel: document.getElementById("lc-diag-label"),
   lcDiagContent: document.getElementById("lc-diag-content"),
+  lcTranscriptGroup: document.getElementById("lc-transcript-group"),
+  lcTranscriptContent: document.getElementById("lc-transcript-content"),
 
-  // Custom Special Judge / Checker Modal
+  // Custom Special Judge / Checker & Interactive Interactor Modal
   checkerModal: document.getElementById("checker-modal"),
+  checkerModalTitle: document.getElementById("checker-modal-title"),
   btnCloseCheckerModal: document.getElementById("btn-close-checker-modal"),
   btnCloseCheckerCancel: document.getElementById("btn-close-checker-cancel"),
+  checkerModeSelect: document.getElementById("checker-mode-select"),
   checkerLangSelect: document.getElementById("checker-lang-select"),
   checkerConventionSelect: document.getElementById("checker-convention-select"),
   btnInsertCheckerStarter: document.getElementById("btn-insert-checker-starter"),
@@ -536,6 +540,9 @@ const elements = {
   checkerBundledSelect: document.getElementById("checker-bundled-select"),
   btnLoadBundledChecker: document.getElementById("btn-load-bundled-checker"),
   checkerEnabledToggle: document.getElementById("checker-enabled-toggle"),
+  checkerEnabledLabel: document.getElementById("checker-enabled-label"),
+  checkerEditorLabel: document.getElementById("checker-editor-label"),
+  checkerFooterNote: document.getElementById("checker-footer-note"),
   checkerCodeEditor: document.getElementById("checker-code-editor"),
   checkerModalStatus: document.getElementById("checker-modal-status"),
   btnSaveChecker: document.getElementById("btn-save-checker"),
@@ -4749,6 +4756,46 @@ function selectTestcaseDetail(tc) {
     }
   }
 
+  if (elements.lcTranscriptGroup && elements.lcTranscriptContent) {
+    const rawTx = typeof tc.interaction_transcript === "string" ? tc.interaction_transcript.trim() : "";
+    if (rawTx) {
+      elements.lcTranscriptGroup.style.display = "flex";
+      elements.lcTranscriptContent.innerHTML = "";
+      rawTx.split("\n").forEach((line) => {
+        if (line.startsWith("... [interaction transcript truncated]")) {
+          const note = document.createElement("div");
+          note.className = "transcript-trunc";
+          note.textContent = line;
+          elements.lcTranscriptContent.appendChild(note);
+          return;
+        }
+        const row = document.createElement("div");
+        row.className = "transcript-line";
+        if (line.startsWith("[I->S] ")) {
+          const badge = document.createElement("span");
+          badge.className = "transcript-dir transcript-dir-int";
+          badge.textContent = "I→S";
+          const txt = document.createElement("span");
+          txt.textContent = line.slice(7);
+          row.append(badge, txt);
+        } else if (line.startsWith("[S->I] ")) {
+          const badge = document.createElement("span");
+          badge.className = "transcript-dir transcript-dir-sol";
+          badge.textContent = "S→I";
+          const txt = document.createElement("span");
+          txt.textContent = line.slice(7);
+          row.append(badge, txt);
+        } else {
+          row.textContent = line;
+        }
+        elements.lcTranscriptContent.appendChild(row);
+      });
+    } else {
+      elements.lcTranscriptGroup.style.display = "none";
+      elements.lcTranscriptContent.innerHTML = "";
+    }
+  }
+
   // Update Visual Side-by-Side Diff and Whitespace Inspector
   updateDiffViewer(tc.expected_preview || "", tc.actual_preview || "");
   detectWhitespaceDifferences(tc.actual_preview || "", tc.expected_preview || "");
@@ -6248,10 +6295,33 @@ function initEventListeners() {
   if (elements.btnInsertCheckerStarter) {
     elements.btnInsertCheckerStarter.addEventListener("click", () => {
       if (!elements.checkerCodeEditor) return;
+      const mode = (elements.checkerModeSelect && elements.checkerModeSelect.value) || "checker";
       const lang = (elements.checkerLangSelect && elements.checkerLangSelect.value) || "python";
       const conv = (elements.checkerConventionSelect && elements.checkerConventionSelect.value) || "standard";
-      elements.checkerCodeEditor.value = getCheckerStarterCode(lang, conv);
-      setCheckerModalStatus("Inserted starter template. Edit logic and click Save Checker.", "success");
+      elements.checkerCodeEditor.value = mode === "interactive"
+        ? getInteractorStarterCode(lang, conv)
+        : getCheckerStarterCode(lang, conv);
+      const saveLabel = mode === "interactive" ? "Save Interactor" : "Save Checker";
+      setCheckerModalStatus(`Inserted starter template. Edit logic and click ${saveLabel}.`, "success");
+    });
+  }
+  if (elements.checkerModeSelect) {
+    elements.checkerModeSelect.addEventListener("change", async () => {
+      const mode = elements.checkerModeSelect.value || "checker";
+      syncCheckerModalModeUI(mode);
+      if (state.activeContestId && state.activeProblemId) {
+        try {
+          const res = await fetch(
+            `/api/problems/${encodeURIComponent(state.activeContestId)}/${encodeURIComponent(state.activeProblemId)}/checker?mode=${encodeURIComponent(mode)}`
+          );
+          if (res.ok) {
+            const data = await res.json();
+            if (elements.checkerCodeEditor) elements.checkerCodeEditor.value = data.code || "";
+            if (elements.checkerEnabledToggle) elements.checkerEnabledToggle.checked = Boolean(data.enabled);
+          }
+        } catch (e) {}
+      }
+      setCheckerModalStatus("");
     });
   }
   if (elements.btnLoadBundledChecker) {
@@ -7620,12 +7690,18 @@ function getActiveCompareMode() {
 
 function syncCompareModeControl() {
   const mode = getActiveCompareMode();
+  const chkEnabled = Boolean(state.activeCheckerConfig && state.activeCheckerConfig.enabled);
+  const chkMode = (state.activeCheckerConfig && state.activeCheckerConfig.mode) || "checker";
   if (elements.compareModeSelect) {
     elements.compareModeSelect.value = mode;
     const autoOpt = elements.compareModeSelect.querySelector('option[value="auto"]');
     if (autoOpt) {
-      if (state.activeCheckerConfig && state.activeCheckerConfig.enabled) {
+      if (chkEnabled && chkMode === "interactive") {
+        autoOpt.textContent = "Compare: Auto (Interactive)";
+      } else if (chkEnabled) {
         autoOpt.textContent = "Compare: Auto (Checker)";
+      } else if (state.activeProblem && state.activeProblem.validation_mode === "interactive") {
+        autoOpt.textContent = "Compare: Auto (Interactive?)";
       } else if (state.activeProblem && state.activeProblem.validation_mode === "float") {
         autoOpt.textContent = "Compare: Auto (Float)";
       } else {
@@ -7633,19 +7709,157 @@ function syncCompareModeControl() {
       }
     }
   }
-  const chkEnabled = Boolean(state.activeCheckerConfig && state.activeCheckerConfig.enabled);
   const hasBundled = Boolean(state.activeProblem && state.activeProblem.has_bundled_validator);
   if (elements.btnOpenChecker) {
     elements.btnOpenChecker.classList.toggle("is-configured", chkEnabled);
     elements.btnOpenChecker.title = chkEnabled
-      ? "Custom checker enabled for this problem"
+      ? (chkMode === "interactive" ? "Interactive interactor enabled for this problem" : "Custom checker enabled for this problem")
       : hasBundled
         ? "Problem archive includes output_validators preview (click to inspect)"
-        : "Configure custom special judge / checker";
+        : "Configure custom special judge / interactive interactor";
   }
   if (elements.checkerActiveDot) {
     elements.checkerActiveDot.style.display = chkEnabled ? "inline-block" : "none";
   }
+}
+
+function syncCheckerModalModeUI(mode) {
+  const isInt = mode === "interactive";
+  if (elements.checkerModalTitle) {
+    elements.checkerModalTitle.textContent = isInt
+      ? "Interactive Problem Interactor"
+      : "Custom Special Judge / Output Checker";
+  }
+  if (elements.checkerConventionSelect) {
+    const stdOpt = elements.checkerConventionSelect.querySelector('option[value="standard"]');
+    const domOpt = elements.checkerConventionSelect.querySelector('option[value="domjudge"]');
+    if (stdOpt) {
+      stdOpt.textContent = isInt
+        ? "Standard (argv: in ans, bidirectional stdio, exit 0=AC)"
+        : "Standard (argv: in ans out, exit 0=AC)";
+    }
+    if (domOpt) {
+      domOpt.textContent = isInt
+        ? "DOMjudge (argv: in ans feedback_dir, bidirectional stdio, exit 42=AC / 43=WA)"
+        : "DOMjudge (argv: in ans feedback_dir, stdin=out, exit 42=AC / 43=WA)";
+    }
+  }
+  if (elements.checkerEnabledLabel) {
+    elements.checkerEnabledLabel.innerHTML = isInt
+      ? "Enable this interactor automatically in <strong>Compare: Auto</strong> mode"
+      : "Enable this custom checker automatically in <strong>Compare: Auto</strong> mode";
+  }
+  if (elements.checkerEditorLabel) {
+    elements.checkerEditorLabel.textContent = isInt ? "Interactor Source Code" : "Checker Source Code";
+  }
+  if (elements.checkerCodeEditor) {
+    elements.checkerCodeEditor.placeholder = isInt
+      ? "# Write your interactive judge here (remember flush=True!), or click 'Insert Starter'..."
+      : "# Write your custom output validator here, or click 'Insert Starter'...";
+  }
+  if (elements.checkerFooterNote) {
+    elements.checkerFooterNote.textContent = isInt
+      ? "Runs sequentially with deadlock/idleness detection and turn-by-turn transcript capture"
+      : "Runs isolated per test case (5s / 512 MB cap) inside your user workspace";
+  }
+  if (elements.btnSaveChecker) {
+    elements.btnSaveChecker.textContent = isInt ? "Save Interactor" : "Save Checker";
+  }
+}
+
+function getInteractorStarterCode(lang, convention) {
+  const isDom = convention === "domjudge";
+  const acCode = isDom ? 42 : 0;
+  const waCode = isDom ? 43 : 1;
+  if (lang === "cpp") {
+    return [
+      "#include <bits/stdc++.h>",
+      "using namespace std;",
+      "",
+      `// ${isDom ? "DOMjudge" : "Standard"} Interactive Judge: argv[1]=in, argv[2]=ans${isDom ? ", argv[3]=feedback_dir" : ""}`,
+      `// Remember to flush stdout after every write! Exit ${acCode}=AC, ${waCode}=WA.`,
+      "int main(int argc, char** argv) {",
+      "    ifstream fin(argv[1]);",
+      "    int secret = 42;",
+      "    if (!(fin >> secret)) secret = 42;",
+      "    int n = 100;",
+      "    cout << n << '\\n' << flush;",
+      "    string op;",
+      "    int x;",
+      "    for (int q = 0; q < 20 && cin >> op >> x; ++q) {",
+      "        if (op == \"!\") {",
+      "            if (x == secret) return " + acCode + ";",
+      "            cerr << \"Wrong guess: expected \" << secret << \", got \" << x << '\\n';",
+      "            return " + waCode + ";",
+      "        }",
+      "        if (x < secret) cout << '<' << '\\n' << flush;",
+      "        else if (x > secret) cout << '>' << '\\n' << flush;",
+      "        else cout << '=' << '\\n' << flush;",
+      "    }",
+      "    cerr << \"No final answer within query limit\\n\";",
+      "    return " + waCode + ";",
+      "}",
+    ].join("\n");
+  }
+  if (lang === "java") {
+    return [
+      "import java.io.*;",
+      "import java.util.*;",
+      "",
+      "public class Interactor {",
+      "    public static void main(String[] args) throws Exception {",
+      "        int secret = 42;",
+      "        try (Scanner fin = new Scanner(new FileInputStream(args[0]))) {",
+      "            if (fin.hasNextInt()) secret = fin.nextInt();",
+      "        }",
+      "        PrintWriter out = new PrintWriter(System.out, true);",
+      "        Scanner in = new Scanner(System.in);",
+      "        out.println(100);",
+      "        for (int q = 0; q < 20 && in.hasNext(); q++) {",
+      "            String op = in.next();",
+      "            int x = in.nextInt();",
+      "            if (\"!\".equals(op)) {",
+      `                if (x == secret) System.exit(${acCode});`,
+      "                System.err.println(\"Wrong guess: expected \" + secret + \", got \" + x);",
+      `                System.exit(${waCode});`,
+      "            }",
+      "            if (x < secret) out.println(\"<\");",
+      "            else if (x > secret) out.println(\">\");",
+      "            else out.println(\"=\");",
+      "        }",
+      "        System.err.println(\"No final answer within query limit\");",
+      `        System.exit(${waCode});`,
+      "    }",
+      "}",
+    ].join("\n");
+  }
+  return [
+    "import sys",
+    "from pathlib import Path",
+    "",
+    `# ${isDom ? "DOMjudge" : "Standard"} Interactive Judge: argv=[script, in_path, ans_path${isDom ? ", feedback_dir" : ""}]`,
+    `# Always pass flush=True when writing to stdout! Exit ${acCode}=AC, ${waCode}=WA.`,
+    "in_text = Path(sys.argv[1]).read_text(encoding='utf-8', errors='replace').split()",
+    "secret = int(in_text[0]) if in_text else 42",
+    "print(100, flush=True)",
+    "for _ in range(20):",
+    "    line = sys.stdin.readline()",
+    "    if not line:",
+    "        break",
+    "    parts = line.split()",
+    "    if len(parts) < 2:",
+    "        sys.stderr.write(f'Invalid query: {line!r}\\n')",
+    `        sys.exit(${waCode})`,
+    "    op, x = parts[0], int(parts[1])",
+    "    if op == '!':",
+    "        if x == secret:",
+    `            sys.exit(${acCode})`,
+    "        sys.stderr.write(f'Wrong guess: expected {secret}, got {x}\\n')",
+    `        sys.exit(${waCode})`,
+    "    print('<' if x < secret else ('>' if x > secret else '='), flush=True)",
+    "sys.stderr.write('No final answer within query limit\\n')",
+    `sys.exit(${waCode})`,
+  ].join("\n");
 }
 
 async function loadProblemCheckerConfig(contestId, problemId) {
@@ -7789,6 +8003,9 @@ async function openCheckerModal() {
     if (res.ok) {
       const data = await res.json();
       state.activeCheckerConfig = data;
+      const effMode = data.mode || "checker";
+      if (elements.checkerModeSelect) elements.checkerModeSelect.value = effMode;
+      syncCheckerModalModeUI(effMode);
       if (elements.checkerLangSelect) elements.checkerLangSelect.value = data.lang || "python";
       if (elements.checkerConventionSelect) elements.checkerConventionSelect.value = data.convention || "standard";
       if (elements.checkerEnabledToggle) elements.checkerEnabledToggle.checked = Boolean(data.enabled);
@@ -7831,31 +8048,35 @@ function closeCheckerModal() {
 
 async function saveCheckerFromModal() {
   if (!state.activeContestId || !state.activeProblemId) return;
+  const mode = (elements.checkerModeSelect && elements.checkerModeSelect.value) || "checker";
   const lang = (elements.checkerLangSelect && elements.checkerLangSelect.value) || "python";
   const convention = (elements.checkerConventionSelect && elements.checkerConventionSelect.value) || "standard";
   const enabled = Boolean(elements.checkerEnabledToggle && elements.checkerEnabledToggle.checked);
   const code = (elements.checkerCodeEditor && elements.checkerCodeEditor.value) || "";
+  const isInt = mode === "interactive";
 
   if (elements.btnSaveChecker) elements.btnSaveChecker.disabled = true;
-  setCheckerModalStatus("Saving custom checker...");
+  setCheckerModalStatus(isInt ? "Saving interactor..." : "Saving custom checker...");
   try {
     const res = await fetch(
       `/api/problems/${encodeURIComponent(state.activeContestId)}/${encodeURIComponent(state.activeProblemId)}/checker`,
       {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ lang, convention, enabled, code }),
+        body: JSON.stringify({ mode, lang, convention, enabled, code }),
       }
     );
     const data = await res.json();
     if (!res.ok) {
-      setCheckerModalStatus(data.detail || `Failed to save checker (HTTP ${res.status}).`, "error");
+      setCheckerModalStatus(data.detail || `Failed to save ${isInt ? "interactor" : "checker"} (HTTP ${res.status}).`, "error");
       return;
     }
     state.activeCheckerConfig = data;
     syncCompareModeControl();
     setCheckerModalStatus(
-      enabled ? "Saved and enabled for Auto / Custom Checker runs." : "Checker script saved (currently disabled).",
+      enabled
+        ? (isInt ? "Saved and enabled for Auto / Interactive runs." : "Saved and enabled for Auto / Custom Checker runs.")
+        : (isInt ? "Interactor script saved (currently disabled)." : "Checker script saved (currently disabled)."),
       "success"
     );
   } catch (err) {

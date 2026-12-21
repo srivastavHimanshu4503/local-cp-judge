@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -25,6 +26,9 @@ from app.models import (
 
 
 MAX_CHILD_OUTPUT_BYTES = 32 * 1024 * 1024  # 32 MB stdout+stderr cap
+MAX_INTERACTIVE_TRANSCRIPT_LINES = 200
+MAX_INTERACTIVE_TRANSCRIPT_BYTES = 4096
+MAX_INTERACTIVE_LINE_CHARS = 240
 _SAFE_ENV_KEYS = (
     "PATH",
     "SYSTEMROOT",
@@ -835,3 +839,462 @@ def run_custom_input(
         stderr_preview=stderr_preview,
         exit_code=returncode if returncode is not None else -1,
     )
+
+
+def _sample_process_tree_rss(ps_proc: Optional[psutil.Process]) -> int:
+    """Returns total RSS in bytes across ps_proc and its recursive children."""
+    if ps_proc is None:
+        return 0
+    try:
+        rss = ps_proc.memory_info().rss
+        for child in ps_proc.children(recursive=True):
+            try:
+                rss += child.memory_info().rss
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        return rss
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return 0
+
+
+def _close_stream_quietly(stream: Any) -> None:
+    if stream is None:
+        return
+    try:
+        stream.close()
+    except OSError:
+        pass
+    except ValueError:
+        pass
+
+
+def run_interactive_test(
+    run_cmd: list[str],
+    interactor_cmd: list[str],
+    test_case: TestCaseInfo,
+    build_dir: Path,
+    *,
+    convention: str = "standard",
+    time_limit_sec: float = 2.0,
+    memory_limit_mb: int = 1024,
+    interactor_memory_limit_mb: int = 512,
+    max_preview_bytes: int = 500,
+    interactor_build_dir: Optional[Path] = None,
+) -> TestCaseResult:
+    """
+    Executes a solution and an interactor bidirectionally via relay threads.
+    - Enforces independent time/memory limits for solution and interactor.
+    - Detects deadlock / missing flush() via idleness timeout and terminates both process trees.
+    - Records a bounded [I->S] / [S->I] interaction transcript without holding full files in RAM.
+    - Supports 'standard' (argv: [in, ans], exit 0=AC) and
+      'domjudge' (argv: [in, ans, feedback_dir], exit 42=AC / 43=WA).
+    """
+    build_dir.mkdir(parents=True, exist_ok=True)
+    ensure_windows_python_shims(build_dir)
+
+    int_env_dir = interactor_build_dir or build_dir
+    ensure_windows_python_shims(int_env_dir)
+
+    work_dir = build_dir / f"int_{uuid.uuid4().hex[:10]}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    feedback_dir = work_dir / "feedback"
+    sol_stderr_path = work_dir / "sol.err"
+    int_stderr_path = work_dir / "int.err"
+    norm_conv = (convention or "standard").strip().lower()
+
+    sol_tl = max(float(time_limit_sec), 0.1)
+    int_tl = max(sol_tl + 3.0, 5.0)
+    idle_limit = max(sol_tl, 2.0)
+
+    sol_proc: Optional[subprocess.Popen] = None
+    int_proc: Optional[subprocess.Popen] = None
+    sol_stderr_file = None
+    int_stderr_file = None
+    t_sol_to_int: Optional[threading.Thread] = None
+    t_int_to_sol: Optional[threading.Thread] = None
+
+    lock = threading.Lock()
+    state: dict[str, Any] = {
+        "total_bytes": 0,
+        "last_activity": time.perf_counter(),
+        "output_exceeded": False,
+        "transcript_lines": [],
+        "transcript_bytes": 0,
+        "transcript_truncated": False,
+        "sol_lines": [],
+        "sol_bytes": 0,
+    }
+
+    def _record_line(direction: str, raw_text: str) -> None:
+        cleaned = raw_text.replace("\r", "")
+        if len(cleaned) > MAX_INTERACTIVE_LINE_CHARS:
+            cleaned = cleaned[:MAX_INTERACTIVE_LINE_CHARS] + "..."
+        entry = f"[{direction}] {cleaned}"
+        encoded_len = len(entry.encode("utf-8", errors="replace")) + 1
+        with lock:
+            if not state["transcript_truncated"]:
+                if (
+                    len(state["transcript_lines"]) >= MAX_INTERACTIVE_TRANSCRIPT_LINES
+                    or state["transcript_bytes"] + encoded_len > MAX_INTERACTIVE_TRANSCRIPT_BYTES
+                ):
+                    state["transcript_truncated"] = True
+                else:
+                    state["transcript_lines"].append(entry)
+                    state["transcript_bytes"] += encoded_len
+            if direction == "S->I" and state["sol_bytes"] < max_preview_bytes:
+                sol_lines: list[str] = state["sol_lines"]
+                sol_lines.append(cleaned)
+                state["sol_bytes"] += len(cleaned) + 1
+
+    def _relay(src: Any, dst: Any, direction: str) -> None:
+        pending = bytearray()
+        try:
+            while True:
+                chunk = src.read(4096)
+                if not chunk:
+                    break
+                with lock:
+                    state["last_activity"] = time.perf_counter()
+                    state["total_bytes"] += len(chunk)
+                    if state["total_bytes"] > MAX_CHILD_OUTPUT_BYTES:
+                        state["output_exceeded"] = True
+                        break
+
+                # Forward immediately to avoid interactive buffering deadlocks
+                view = memoryview(chunk)
+                written = 0
+                while written < len(view):
+                    n = dst.write(view[written:])
+                    if n is None or n <= 0:
+                        raise BrokenPipeError("Peer pipe closed during write")
+                    written += n
+                try:
+                    dst.flush()
+                except (OSError, ValueError):
+                    pass
+
+                # Parse into bounded transcript lines
+                pending.extend(chunk)
+                while True:
+                    nl_idx = pending.find(b"\n")
+                    if nl_idx == -1:
+                        if len(pending) > MAX_INTERACTIVE_LINE_CHARS * 2:
+                            text = pending[:MAX_INTERACTIVE_LINE_CHARS].decode("utf-8", errors="replace")
+                            del pending[:MAX_INTERACTIVE_LINE_CHARS]
+                            _record_line(direction, text + "...")
+                        break
+                    line_bytes = bytes(pending[:nl_idx])
+                    del pending[: nl_idx + 1]
+                    _record_line(direction, line_bytes.decode("utf-8", errors="replace"))
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            if pending:
+                _record_line(direction, pending.decode("utf-8", errors="replace"))
+            _close_stream_quietly(dst)
+
+    sol_peak_rss = 0
+    int_peak_rss = 0
+    sol_timed_out = False
+    int_timed_out = False
+    idle_timed_out = False
+    sol_memory_exceeded = False
+    int_memory_exceeded = False
+    int_finished_first = False
+    sol_finished_at: Optional[float] = None
+    int_finished_at: Optional[float] = None
+    start_time = time.perf_counter()
+
+    try:
+        in_path = Path(test_case.in_path).resolve()
+        if test_case.ans_path and Path(test_case.ans_path).exists():
+            effective_ans = Path(test_case.ans_path).resolve()
+        else:
+            effective_ans = work_dir / "empty.ans"
+            effective_ans.write_text("", encoding="utf-8")
+
+        if norm_conv == "domjudge":
+            feedback_dir.mkdir(parents=True, exist_ok=True)
+            int_cmd = list(interactor_cmd) + [
+                str(in_path),
+                str(effective_ans),
+                str(feedback_dir.resolve()),
+            ]
+        else:
+            int_cmd = list(interactor_cmd) + [
+                str(in_path),
+                str(effective_ans),
+            ]
+
+        sol_env = _build_sandboxed_env(build_dir, include_pythonpath=True)
+        int_env = _build_sandboxed_env(int_env_dir, include_pythonpath=True)
+
+        sol_stderr_file = open(sol_stderr_path, "wb")
+        int_stderr_file = open(int_stderr_path, "wb")
+
+        popen_base: dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "bufsize": 0,
+        }
+        if os.name == "nt":
+            popen_base["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_base["start_new_session"] = True
+
+        int_proc = subprocess.Popen(
+            int_cmd,
+            stderr=int_stderr_file,
+            cwd=str(work_dir.resolve()),
+            env=int_env,
+            **popen_base,
+        )
+        sol_proc = subprocess.Popen(
+            run_cmd,
+            stderr=sol_stderr_file,
+            cwd=str(build_dir.resolve()),
+            env=sol_env,
+            **popen_base,
+        )
+
+        try:
+            sol_ps = psutil.Process(sol_proc.pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            sol_ps = None
+        try:
+            int_ps = psutil.Process(int_proc.pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            int_ps = None
+
+        t_sol_to_int = threading.Thread(
+            target=_relay,
+            args=(sol_proc.stdout, int_proc.stdin, "S->I"),
+            daemon=True,
+        )
+        t_int_to_sol = threading.Thread(
+            target=_relay,
+            args=(int_proc.stdout, sol_proc.stdin, "I->S"),
+            daemon=True,
+        )
+        t_sol_to_int.start()
+        t_int_to_sol.start()
+
+        while True:
+            now = time.perf_counter()
+            sol_exit = sol_proc.poll()
+            int_exit = int_proc.poll()
+
+            if sol_exit is not None and sol_finished_at is None:
+                sol_finished_at = now
+            if int_exit is not None and int_finished_at is None:
+                int_finished_at = now
+                if sol_exit is None:
+                    int_finished_first = True
+
+            if sol_exit is not None and int_exit is not None:
+                break
+
+            with lock:
+                out_exc = bool(state["output_exceeded"])
+                last_act = float(state["last_activity"])
+
+            if out_exc:
+                kill_process_tree(sol_proc.pid)
+                kill_process_tree(int_proc.pid)
+                break
+
+            if sol_exit is None:
+                sol_rss = _sample_process_tree_rss(sol_ps)
+                if sol_rss > sol_peak_rss:
+                    sol_peak_rss = sol_rss
+                if sol_peak_rss > memory_limit_mb * 1024 * 1024:
+                    sol_memory_exceeded = True
+                    kill_process_tree(sol_proc.pid)
+                    kill_process_tree(int_proc.pid)
+                    break
+
+                if int_exit is not None and int_finished_at is not None and (now - int_finished_at) > 1.0:
+                    # Interactor already finished; stop lingering solution waiting on closed stdin
+                    kill_process_tree(sol_proc.pid)
+                    break
+
+                if (now - start_time) > sol_tl and int_exit is None:
+                    sol_timed_out = True
+                    kill_process_tree(sol_proc.pid)
+                    kill_process_tree(int_proc.pid)
+                    break
+
+            if int_exit is None:
+                int_rss = _sample_process_tree_rss(int_ps)
+                if int_rss > int_peak_rss:
+                    int_peak_rss = int_rss
+                if int_peak_rss > interactor_memory_limit_mb * 1024 * 1024:
+                    int_memory_exceeded = True
+                    kill_process_tree(sol_proc.pid)
+                    kill_process_tree(int_proc.pid)
+                    break
+
+                if sol_exit is not None and sol_finished_at is not None and (now - sol_finished_at) > 2.0:
+                    int_timed_out = True
+                    kill_process_tree(int_proc.pid)
+                    break
+
+                if (now - start_time) > int_tl:
+                    int_timed_out = True
+                    kill_process_tree(sol_proc.pid)
+                    kill_process_tree(int_proc.pid)
+                    break
+
+            if sol_exit is None and int_exit is None and (now - last_act) > idle_limit:
+                idle_timed_out = True
+                kill_process_tree(sol_proc.pid)
+                kill_process_tree(int_proc.pid)
+                break
+
+            time.sleep(0.01)
+
+        sol_time_ms = round(((sol_finished_at or time.perf_counter()) - start_time) * 1000.0, 2)
+        sol_mem_mb = round(sol_peak_rss / (1024 * 1024), 2)
+
+        # Ensure both child trees are completely terminated before closing pipes / reading feedback
+        if sol_proc.poll() is None:
+            kill_process_tree(sol_proc.pid)
+        if int_proc.poll() is None:
+            kill_process_tree(int_proc.pid)
+
+        for pipe_attr in (sol_proc.stdout, sol_proc.stdin, int_proc.stdout, int_proc.stdin):
+            _close_stream_quietly(pipe_attr)
+
+        if t_sol_to_int is not None:
+            t_sol_to_int.join(timeout=0.5)
+        if t_int_to_sol is not None:
+            t_int_to_sol.join(timeout=0.5)
+
+        _close_stream_quietly(sol_stderr_file)
+        sol_stderr_file = None
+        _close_stream_quietly(int_stderr_file)
+        int_stderr_file = None
+
+        sol_exit = sol_proc.returncode
+        int_exit = int_proc.returncode
+
+        with lock:
+            out_exc = bool(state["output_exceeded"])
+            transcript_lines = list(state["transcript_lines"])
+            truncated = bool(state["transcript_truncated"])
+            sol_preview_lines = list(state["sol_lines"])
+
+        if truncated:
+            transcript_lines.append("... [interaction transcript truncated]")
+        transcript = "\n".join(transcript_lines)
+
+        actual_preview = "\n".join(sol_preview_lines)
+        if len(actual_preview) > max_preview_bytes:
+            actual_preview = actual_preview[:max_preview_bytes] + "\n... [truncated]"
+
+        max_stderr_bytes = max(max_preview_bytes, 8192)
+        input_preview = read_file_preview(Path(test_case.in_path), max_preview_bytes)
+        expected_preview = read_file_preview(Path(test_case.ans_path), max_preview_bytes) if test_case.ans_path else ""
+        sol_stderr_preview = read_file_preview(sol_stderr_path, max_stderr_bytes)
+
+        # Extract interactor diagnostic message
+        int_msg = ""
+        feedback_candidates: list[Path] = []
+        if norm_conv == "domjudge":
+            feedback_candidates.extend([
+                feedback_dir / "judgemessage.txt",
+                feedback_dir / "judgeerror.txt",
+            ])
+        feedback_candidates.append(int_stderr_path)
+        cap = min(max_preview_bytes, 400)
+        for cand in feedback_candidates:
+            if cand.exists() and cand.is_file():
+                preview = " ".join(read_file_preview(cand, cap).splitlines()).strip()
+                if preview:
+                    int_msg = preview
+                    break
+
+        int_explicit_wa = (
+            (norm_conv == "domjudge" and int_exit == 43)
+            or (norm_conv != "domjudge" and int_exit is not None and int_exit != 0)
+        )
+        int_explicit_ac = (
+            (norm_conv == "domjudge" and int_exit == 42)
+            or (norm_conv != "domjudge" and int_exit == 0)
+        )
+        benign_pipe_exit = sol_exit in (None, 0, -13, 141, 15, -15, 1)
+
+        if out_exc:
+            verdict = Verdict.RE.value
+            diff_message = f"Interactive Output Limit Exceeded (> {MAX_CHILD_OUTPUT_BYTES // (1024 * 1024)} MB relayed)"
+        elif sol_memory_exceeded:
+            verdict = Verdict.MLE.value
+            diff_message = f"Memory Limit Exceeded (> {memory_limit_mb} MB)"
+        elif int_explicit_wa and not sol_timed_out and (int_finished_first or sol_exit in (None, 0)):
+            # Interactor WA takes precedence even if closing the pipe caused BrokenPipeError / SIGPIPE in solution
+            verdict = Verdict.WA.value
+            if norm_conv == "domjudge":
+                diff_message = f"Wrong Answer (DOMjudge Interactor): {int_msg}" if int_msg else "Wrong Answer (DOMjudge Interactor)"
+            else:
+                code_str = str(int_exit) if int_exit is not None else "unknown"
+                diff_message = f"Wrong Answer (Interactor exit {code_str})" + (f": {int_msg}" if int_msg else "")
+        elif idle_timed_out:
+            verdict = Verdict.TLE.value
+            diff_message = f"Time/Idleness Limit Exceeded (> {idle_limit:.1f}s without I/O — possible missing flush() or deadlock)"
+        elif sol_timed_out:
+            verdict = Verdict.TLE.value
+            diff_message = f"Time Limit Exceeded (> {sol_tl}s)"
+        elif int_memory_exceeded:
+            verdict = Verdict.RE.value
+            diff_message = f"Interactor Memory Limit Exceeded (> {interactor_memory_limit_mb} MB)"
+        elif int_timed_out:
+            verdict = Verdict.TLE.value
+            diff_message = f"Interactor Time Limit Exceeded (> {int_tl:.1f}s)"
+        elif int_explicit_ac and (sol_exit == 0 or (int_finished_first and benign_pipe_exit)):
+            verdict = Verdict.AC.value
+            label = "DOMjudge Interactor" if norm_conv == "domjudge" else "Interactor"
+            diff_message = f"Accepted ({label}): {int_msg}" if int_msg else f"Accepted ({label})"
+        elif sol_exit is not None and sol_exit != 0:
+            verdict = Verdict.RE.value
+            diff_message = f"Runtime Error (Exit Code {sol_exit})"
+        elif norm_conv == "domjudge":
+            code_str = str(int_exit) if int_exit is not None else "unknown"
+            verdict = Verdict.WA.value
+            diff_message = (
+                f"Interactor Failed (DOMjudge exit {code_str}, expected 42/43)"
+                + (f": {int_msg}" if int_msg else "")
+            )
+        else:
+            code_str = str(int_exit) if int_exit is not None else "unknown"
+            verdict = Verdict.WA.value
+            diff_message = f"Wrong Answer (Interactor exit {code_str})" + (f": {int_msg}" if int_msg else "")
+
+        return TestCaseResult(
+            test_name=test_case.name,
+            suite=test_case.suite,
+            description=test_case.description,
+            verdict=verdict,
+            time_ms=sol_time_ms,
+            memory_mb=sol_mem_mb,
+            input_size_bytes=test_case.input_size_bytes,
+            input_preview=input_preview,
+            expected_preview=expected_preview,
+            actual_preview=actual_preview,
+            stderr_preview=sol_stderr_preview,
+            diff_message=diff_message,
+            interaction_transcript=transcript,
+        )
+    finally:
+        if sol_proc is not None and sol_proc.poll() is None:
+            kill_process_tree(sol_proc.pid)
+        if int_proc is not None and int_proc.poll() is None:
+            kill_process_tree(int_proc.pid)
+        if sol_proc is not None:
+            _close_stream_quietly(sol_proc.stdout)
+            _close_stream_quietly(sol_proc.stdin)
+        if int_proc is not None:
+            _close_stream_quietly(int_proc.stdout)
+            _close_stream_quietly(int_proc.stdin)
+        _close_stream_quietly(sol_stderr_file)
+        _close_stream_quietly(int_stderr_file)
+        shutil.rmtree(work_dir, ignore_errors=True)

@@ -867,6 +867,13 @@
                     </div>
                     <div id="lc-diag-content" class="lc-diff-banner"></div>
                   </div>
+
+                  <div id="lc-transcript-group" class="lc-io-group" style="display: none;">
+                    <div class="lc-io-header">
+                      <span class="lc-io-label">Interaction Transcript</span>
+                    </div>
+                    <div id="lc-transcript-content" class="lc-transcript-box"></div>
+                  </div>
                 </div>
 
                 <div class="lc-all-tests-wrapper">
@@ -1096,6 +1103,7 @@
                 <option value="float_1e6">Float 1e-6</option>
                 <option value="float_1e9">Float 1e-9</option>
                 <option value="custom">Custom Checker</option>
+                <option value="interactive">Interactive</option>
               </select>
               <button type="button" id="btn-open-checker" class="btn-checker-trigger" title="Configure custom special judge / checker">
                 <i data-lucide="scale" aria-hidden="true"></i>
@@ -1576,6 +1584,13 @@
       <div class="modal-body modal-body-tall">
         <div class="checker-toolbar">
           <div class="checker-field">
+            <label for="checker-mode-select">Mode</label>
+            <select id="checker-mode-select" class="checker-select">
+              <option value="checker">Output Checker</option>
+              <option value="interactive">Interactive Interactor</option>
+            </select>
+          </div>
+          <div class="checker-field">
             <label for="checker-lang-select">Language</label>
             <select id="checker-lang-select" class="checker-select">
               <option value="python">Python 3</option>
@@ -1609,11 +1624,11 @@
 
         <label class="checker-enable-row" for="checker-enabled-toggle">
           <input type="checkbox" id="checker-enabled-toggle">
-          <span>Enable this custom checker automatically in <strong>Compare: Auto</strong> mode</span>
+          <span id="checker-enabled-label">Enable this custom checker automatically in <strong>Compare: Auto</strong> mode</span>
         </label>
 
         <div class="checker-editor-wrap">
-          <label for="checker-code-editor" class="checker-editor-label">Checker Source Code</label>
+          <label for="checker-code-editor" id="checker-editor-label" class="checker-editor-label">Checker Source Code</label>
           <textarea id="checker-code-editor" class="checker-code-editor" rows="12" spellcheck="false" placeholder="# Write your custom output validator here, or click 'Insert Starter'..."></textarea>
         </div>
 
@@ -1622,7 +1637,7 @@
       <div class="modal-footer checklist-modal-footer">
         <span class="checklist-persist-note">
           <i data-lucide="shield-check" aria-hidden="true"></i>
-          <span>Runs isolated per test case (5s / 512 MB cap) inside your user workspace</span>
+          <span id="checker-footer-note">Runs isolated per test case (5s / 512 MB cap) inside your user workspace</span>
         </span>
         <div class="practice-footer-actions">
           <button type="button" id="btn-close-checker-cancel" class="btn btn-outline-subtle">Cancel</button>

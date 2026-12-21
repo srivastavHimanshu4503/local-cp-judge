@@ -116,7 +116,7 @@ class ProblemMeta(BaseModel):
     has_cached_statement: bool = Field(default=False, description="True if full HTML statement is cached locally")
     validation_mode: str = Field(
         default="default",
-        description="Parsed validation mode: 'default', 'float', 'tokens', or 'custom'"
+        description="Parsed validation mode: 'default', 'float', 'tokens', 'custom', or 'interactive'"
     )
     float_abs_tol: Optional[float] = Field(
         default=None,
@@ -225,7 +225,7 @@ class JudgeRunRequest(BaseModel):
     fail_fast: bool = Field(default=False, description="Stop immediately on the first failed test case")
     compare_mode: Optional[str] = Field(
         default=None,
-        description="Optional comparator override: 'auto', 'exact', 'tokens', 'float_1e6', 'float_1e9', 'custom'"
+        description="Optional comparator override: 'auto', 'exact', 'tokens', 'float_1e6', 'float_1e9', 'custom', or 'interactive'"
     )
     float_tolerance: Optional[float] = Field(
         default=None,
@@ -328,6 +328,10 @@ class TestCaseResult(BaseModel):
     actual_preview: str = Field(default="", description="Truncated preview of actual stdout (max 500 chars)")
     stderr_preview: str = Field(default="", description="Truncated preview of stderr output if any")
     diff_message: str = Field(default="", description="Detailed comparison summary or mismatch diagnostic")
+    interaction_transcript: str = Field(
+        default="",
+        description="Bounded preview of [I->S] / [S->I] protocol turns for interactive problems"
+    )
 
 
 class CustomRunResult(BaseModel):
@@ -543,9 +547,10 @@ class AuthStatusResponse(BaseModel):
 
 
 class CheckerConfigResponse(BaseModel):
-    """Per-problem isolated custom checker state & bundled validator previews."""
+    """Per-problem isolated custom checker / interactive interactor state & bundled validator previews."""
     model_config = ConfigDict(populate_by_name=True)
 
+    mode: str = Field(default="checker", description="'checker' (output validator) or 'interactive' (bidirectional interactor)")
     lang: str = Field(default="python")
     code: str = Field(default="")
     enabled: bool = Field(default=False)
@@ -554,9 +559,10 @@ class CheckerConfigResponse(BaseModel):
 
 
 class CheckerUpdateRequest(BaseModel):
-    """Payload to save/enable an isolated user custom checker script."""
+    """Payload to save/enable an isolated user custom checker or interactive interactor script."""
     model_config = ConfigDict(populate_by_name=True)
 
+    mode: str = Field(default="checker", description="'checker' or 'interactive'")
     lang: str = Field(default="python")
     code: str = Field(default="")
     enabled: bool = Field(default=True)
