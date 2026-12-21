@@ -5653,7 +5653,7 @@ html[data-landing="1"] .landing-view {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-end;
-  gap: 12px;
+  gap: 10px 12px;
   margin-bottom: 12px;
 }
 
@@ -5661,6 +5661,12 @@ html[data-landing="1"] .landing-view {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
+}
+
+.checker-field:has(#checker-convention-select) {
+  order: 3;
+  flex: 1 1 100%;
 }
 
 .checker-field label {
@@ -5671,6 +5677,7 @@ html[data-landing="1"] .landing-view {
 
 .checker-select {
   height: 30px;
+  max-width: 100%;
   padding: 0 10px;
   border-radius: 6px;
   border: 1px solid var(--border-subtle);
@@ -5680,6 +5687,7 @@ html[data-landing="1"] .landing-view {
 }
 
 .checker-toolbar-actions {
+  order: 2;
   margin-left: auto;
   display: flex;
   align-items: center;
@@ -5814,15 +5822,27 @@ html[data-landing="1"] .landing-view {
 }
 
 .transcript-dir-int {
-  background-color: rgba(56, 189, 248, 0.14);
-  color: #0284c7;
-  border: 1px solid rgba(56, 189, 248, 0.35);
+  background-color: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+  border: 1px solid rgba(56, 189, 248, 0.38);
 }
 
 .transcript-dir-sol {
-  background-color: rgba(52, 211, 153, 0.14);
-  color: #059669;
-  border: 1px solid rgba(52, 211, 153, 0.35);
+  background-color: rgba(52, 211, 153, 0.16);
+  color: #34d399;
+  border: 1px solid rgba(52, 211, 153, 0.38);
+}
+
+[data-theme="clean-light"] .transcript-dir-int {
+  background-color: rgba(2, 132, 199, 0.12);
+  color: #0369a1;
+  border-color: rgba(2, 132, 199, 0.32);
+}
+
+[data-theme="clean-light"] .transcript-dir-sol {
+  background-color: rgba(5, 150, 105, 0.12);
+  color: #047857;
+  border-color: rgba(5, 150, 105, 0.32);
 }
 
 .transcript-trunc {
@@ -5843,9 +5863,10 @@ html[data-landing="1"] .landing-view {
 .stress-gen-summary {
   list-style: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 10px;
   padding: 8px 12px;
   cursor: pointer;
   font-size: 12px;
@@ -5862,12 +5883,14 @@ html[data-landing="1"] .landing-view {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  white-space: nowrap;
 }
 
 .stress-gen-hint {
   font-size: 11px;
   font-weight: 400;
   color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .stress-gen-badge {
@@ -5876,8 +5899,26 @@ html[data-landing="1"] .landing-view {
   padding: 1px 6px;
   border-radius: 999px;
   background-color: rgba(52, 211, 153, 0.16);
-  color: #059669;
+  color: #34d399;
   border: 1px solid rgba(52, 211, 153, 0.4);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+[data-theme="clean-light"] .stress-gen-badge {
+  background-color: rgba(5, 150, 105, 0.12);
+  color: #047857;
+  border-color: rgba(5, 150, 105, 0.34);
+}
+
+@media (max-width: 1366px) {
+  .console-tabs {
+    gap: 10px;
+  }
+  .console-tabs .view-tab {
+    font-size: 12.2px;
+    gap: 4px;
+  }
 }
 
 .stress-gen-body {
