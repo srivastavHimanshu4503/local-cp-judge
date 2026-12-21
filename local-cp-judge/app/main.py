@@ -15,6 +15,7 @@ import random
 import re
 import secrets
 import shutil
+import statistics
 import string
 import subprocess
 import sys
@@ -23,6 +24,7 @@ import threading
 import time
 import uuid
 import zipfile
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import AsyncGenerator, Optional
 from urllib.parse import urlparse
@@ -41,6 +43,12 @@ from app.auth import (
     RateLimitExceededError,
 )
 from app.models import (
+    AnalyticsDayBucket,
+    AnalyticsLangRow,
+    AnalyticsOverview,
+    AnalyticsRatingRow,
+    AnalyticsResponse,
+    AnalyticsTopicRow,
     AppConfig,
     AuthLoginRequest,
     AuthSignupRequest,
@@ -1125,6 +1133,358 @@ def get_contest_checklist(session_id: Optional[str] = Depends(get_session_id)) -
     except Exception:
         pass
     return ChecklistPayload(contests={}, updated_at=None)
+
+
+_MAX_ANALYTICS_HISTORY_BYTES = 2 * 1024 * 1024
+_VERDICT_KEYS = ("AC", "WA", "TLE", "MLE", "RE", "CE")
+
+
+def _build_user_analytics(session_id: Optional[str]) -> AnalyticsResponse:
+    """Aggregates read-only topic mastery, accuracy, solve-time, and SM-2 load strictly for session_id."""
+    sid = _sanitize_session_id(session_id, allow_registered_user=True)
+    now_dt = datetime.now().astimezone()
+    today = now_dt.date()
+    now_ms = int(now_dt.timestamp() * 1000)
+
+    user_state = auth_manager.load_user_state(sid) if sid else {}
+    if not isinstance(user_state, dict):
+        user_state = {}
+    reviews_map = user_state.get("reviews") if isinstance(user_state.get("reviews"), dict) else {}
+    timers_root = user_state.get("timers") if isinstance(user_state.get("timers"), dict) else {}
+    timers_contests = timers_root.get("contests") if isinstance(timers_root.get("contests"), dict) else {}
+
+    checklist_raw = auth_manager.load_checklist(session_id)
+    cl_contests = checklist_raw.get("contests") if isinstance(checklist_raw, dict) and isinstance(checklist_raw.get("contests"), dict) else {}
+
+    all_contests = list_contests(WORKSPACES_ROOT) + practice_registry.list_sheets()
+
+    total_problems = 0
+    solved_count = 0
+    total_attempts = 0
+    ac_attempts = 0
+    verdict_counts: dict[str, int] = {k: 0 for k in _VERDICT_KEYS}
+    global_solve_secs: list[float] = []
+
+    topic_acc: dict[str, dict] = {}
+    rating_acc: dict[str, dict] = {}
+    lang_acc: dict[str, dict] = {}
+
+    activity_map: dict[str, dict[str, int]] = {}
+    activity_days = [today - timedelta(days=offset) for offset in range(13, -1, -1)]
+    for d in activity_days:
+        activity_map[d.isoformat()] = {"total": 0, "ac": 0}
+
+    forecast_days = [today + timedelta(days=offset) for offset in range(14)]
+    forecast_counts: dict[str, int] = {d.isoformat(): 0 for d in forecast_days}
+    due_now_count = 0
+    ease_factors: list[float] = []
+
+    def _ensure_topic(tag_name: str) -> dict:
+        if tag_name not in topic_acc:
+            topic_acc[tag_name] = {
+                "tag": tag_name,
+                "solved": 0,
+                "total": 0,
+                "attempts": 0,
+                "ac_attempts": 0,
+                "solve_secs": [],
+                "efs": [],
+                "due_count": 0,
+                "sample_contest_id": "",
+                "sample_problem_id": "",
+                "sample_label": "",
+                "has_unsolved_sample": False,
+            }
+        return topic_acc[tag_name]
+
+    def _ensure_rating(rating_val: Optional[int]) -> dict:
+        if isinstance(rating_val, int) and rating_val > 0:
+            label = str(rating_val)
+            rsort = rating_val
+        else:
+            label = "Unrated"
+            rsort = 999999
+        if label not in rating_acc:
+            rating_acc[label] = {
+                "label": label,
+                "rating_sort": rsort,
+                "solved": 0,
+                "total": 0,
+                "attempts": 0,
+                "ac_attempts": 0,
+            }
+        return rating_acc[label]
+
+    seen_reviews: set[str] = set()
+    for contest in all_contests:
+        cid = contest.contest_id
+        is_mock = cid == MOCK_QUIZ_CONTEST_ID
+        cl_probs = (cl_contests.get(cid) or {}).get("problems") if isinstance(cl_contests.get(cid), dict) else {}
+        if not isinstance(cl_probs, dict):
+            cl_probs = {}
+        t_probs = (timers_contests.get(cid) or {}).get("problems") if isinstance(timers_contests.get(cid), dict) else {}
+        if not isinstance(t_probs, dict):
+            t_probs = {}
+
+        for prob in contest.problems:
+            pid = prob.problem_id
+            rev_key = f"{cid}::{pid}"
+            rev_entry = reviews_map.get(rev_key) if isinstance(reviews_map.get(rev_key), dict) else None
+
+            # Read isolated submission history without creating directories or writing files
+            entries: list[dict] = []
+            try:
+                clean_cid = _validate_safe_component(cid, "contest_id")
+                clean_pid = _validate_safe_component(pid, "problem_id")
+                if sid:
+                    hist_file = _resolve_contained(USER_WORKSPACES_ROOT, sid, clean_cid, clean_pid, "submissions_history.json")
+                elif prob.is_practice:
+                    hist_file = _resolve_contained(USER_WORKSPACES_ROOT, "default", clean_cid, clean_pid, "submissions_history.json")
+                else:
+                    hist_file = _resolve_contained(WORKSPACES_ROOT, clean_cid, clean_pid, "submissions_history.json")
+
+                if (
+                    hist_file.exists()
+                    and hist_file.is_file()
+                    and not hist_file.is_symlink()
+                    and hist_file.stat().st_size <= _MAX_ANALYTICS_HISTORY_BYTES
+                ):
+                    raw_hist = json.loads(hist_file.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(raw_hist, list):
+                        entries = [
+                            item for item in raw_hist
+                            if isinstance(item, dict) and not item.get("isReference", False)
+                        ]
+            except Exception:
+                entries = []
+
+            if is_mock and not entries and not rev_entry:
+                continue
+
+            cl_entry = cl_probs.get(pid) if isinstance(cl_probs.get(pid), dict) else {}
+            t_entry = t_probs.get(pid) if isinstance(t_probs.get(pid), dict) else {}
+            is_solved = bool(cl_entry.get("checked")) or bool(t_entry.get("solved"))
+
+            solve_sec: Optional[float] = None
+            raw_solved_at = t_entry.get("solvedAtSec")
+            raw_elapsed = t_entry.get("elapsedSec")
+            if isinstance(raw_solved_at, (int, float)) and raw_solved_at > 0:
+                solve_sec = float(raw_solved_at)
+            elif is_solved and isinstance(raw_elapsed, (int, float)) and raw_elapsed > 0:
+                solve_sec = float(raw_elapsed)
+
+            if not is_mock:
+                total_problems += 1
+                if is_solved:
+                    solved_count += 1
+                if solve_sec is not None:
+                    global_solve_secs.append(solve_sec)
+
+            tags = [str(t).strip() for t in (prob.tags or []) if str(t).strip()]
+            if not tags:
+                tags = ["Untagged"]
+            r_bucket = _ensure_rating(prob.rating)
+            if not is_mock:
+                r_bucket["total"] += 1
+                if is_solved:
+                    r_bucket["solved"] += 1
+
+            prob_attempts = 0
+            prob_ac = 0
+            for rec in entries:
+                verdict = str(rec.get("verdict") or "").upper().strip()
+                if verdict in verdict_counts:
+                    verdict_counts[verdict] += 1
+                lang_key = str(rec.get("lang") or "python").lower().strip()
+                if lang_key == "py":
+                    lang_key = "python"
+                elif lang_key == "c++":
+                    lang_key = "cpp"
+                l_bucket = lang_acc.setdefault(lang_key, {"lang": lang_key, "attempts": 0, "ac_attempts": 0})
+                l_bucket["attempts"] += 1
+                prob_attempts += 1
+                total_attempts += 1
+                is_ac = verdict == "AC"
+                if is_ac:
+                    l_bucket["ac_attempts"] += 1
+                    prob_ac += 1
+                    ac_attempts += 1
+
+                ts_raw = rec.get("timestamp")
+                if isinstance(ts_raw, (int, float)) and ts_raw > 0:
+                    rec_iso = datetime.fromtimestamp(float(ts_raw) / 1000.0, tz=now_dt.tzinfo).date().isoformat()
+                    if rec_iso in activity_map:
+                        activity_map[rec_iso]["total"] += 1
+                        if is_ac:
+                            activity_map[rec_iso]["ac"] += 1
+
+            r_bucket["attempts"] += prob_attempts
+            r_bucket["ac_attempts"] += prob_ac
+
+            prob_ef: Optional[float] = None
+            prob_due = False
+            if rev_entry is not None:
+                seen_reviews.add(rev_key)
+                ef_raw = rev_entry.get("ease_factor")
+                if isinstance(ef_raw, (int, float)) and ef_raw > 0:
+                    prob_ef = float(ef_raw)
+                    ease_factors.append(prob_ef)
+                due_raw = rev_entry.get("due_at")
+                if isinstance(due_raw, (int, float)) and due_raw > 0:
+                    due_date = datetime.fromtimestamp(float(due_raw) / 1000.0, tz=now_dt.tzinfo).date()
+                    if float(due_raw) <= now_ms or due_date <= today:
+                        due_now_count += 1
+                        forecast_counts[today.isoformat()] += 1
+                        prob_due = True
+                    else:
+                        due_iso = due_date.isoformat()
+                        if due_iso in forecast_counts:
+                            forecast_counts[due_iso] += 1
+
+            for tag in tags:
+                tb = _ensure_topic(tag)
+                if not is_mock:
+                    tb["total"] += 1
+                    if is_solved:
+                        tb["solved"] += 1
+                tb["attempts"] += prob_attempts
+                tb["ac_attempts"] += prob_ac
+                if solve_sec is not None:
+                    tb["solve_secs"].append(solve_sec)
+                if prob_ef is not None:
+                    tb["efs"].append(prob_ef)
+                if prob_due:
+                    tb["due_count"] += 1
+                if not tb["sample_problem_id"] or (not is_solved and not tb["has_unsolved_sample"]):
+                    tb["sample_contest_id"] = cid
+                    tb["sample_problem_id"] = pid
+                    tb["sample_label"] = f"{prob.short_name} · {prob.name}"
+                    if not is_solved:
+                        tb["has_unsolved_sample"] = True
+
+    # Account for any review entries whose contest/problem is no longer loaded in catalog
+    for rev_key, rev_entry in reviews_map.items():
+        if rev_key in seen_reviews or not isinstance(rev_entry, dict):
+            continue
+        ef_raw = rev_entry.get("ease_factor")
+        if isinstance(ef_raw, (int, float)) and ef_raw > 0:
+            ease_factors.append(float(ef_raw))
+        due_raw = rev_entry.get("due_at")
+        if isinstance(due_raw, (int, float)) and due_raw > 0:
+            due_date = datetime.fromtimestamp(float(due_raw) / 1000.0, tz=now_dt.tzinfo).date()
+            if float(due_raw) <= now_ms or due_date <= today:
+                due_now_count += 1
+                forecast_counts[today.isoformat()] += 1
+            else:
+                due_iso = due_date.isoformat()
+                if due_iso in forecast_counts:
+                    forecast_counts[due_iso] += 1
+
+    topic_rows: list[AnalyticsTopicRow] = []
+    for tb in topic_acc.values():
+        acc_pct = round((tb["ac_attempts"] / tb["attempts"]) * 100.0, 1) if tb["attempts"] > 0 else None
+        med_sec = round(float(statistics.median(tb["solve_secs"])), 1) if tb["solve_secs"] else None
+        avg_ef = round(sum(tb["efs"]) / len(tb["efs"]), 2) if tb["efs"] else None
+        acc_penalty = (100.0 - acc_pct) if acc_pct is not None else 0.0
+        unsolved_penalty = ((tb["total"] - tb["solved"]) / max(1, tb["total"])) * 25.0
+        ef_penalty = max(0.0, (2.5 - avg_ef) * 35.0) if avg_ef is not None else 0.0
+        due_penalty = min(tb["due_count"] * 12.0, 36.0)
+        weakness = round(
+            acc_penalty + ef_penalty + due_penalty + (unsolved_penalty if tb["attempts"] > 0 else 0.0),
+            2,
+        )
+        topic_rows.append(
+            AnalyticsTopicRow(
+                tag=tb["tag"],
+                solved=tb["solved"],
+                total=tb["total"],
+                attempts=tb["attempts"],
+                ac_attempts=tb["ac_attempts"],
+                accuracy_pct=acc_pct,
+                median_solve_sec=med_sec,
+                avg_ease_factor=avg_ef,
+                due_count=tb["due_count"],
+                weakness_score=weakness,
+                sample_contest_id=tb["sample_contest_id"],
+                sample_problem_id=tb["sample_problem_id"],
+                sample_label=tb["sample_label"],
+            )
+        )
+    topic_rows.sort(key=lambda r: (-r.weakness_score, -r.due_count, -r.attempts, -r.total, r.tag.lower()))
+
+    rating_rows = [
+        AnalyticsRatingRow(
+            label=rb["label"],
+            rating_sort=rb["rating_sort"],
+            solved=rb["solved"],
+            total=rb["total"],
+            attempts=rb["attempts"],
+            ac_attempts=rb["ac_attempts"],
+            accuracy_pct=round((rb["ac_attempts"] / rb["attempts"]) * 100.0, 1) if rb["attempts"] > 0 else None,
+        )
+        for rb in rating_acc.values()
+    ]
+    rating_rows.sort(key=lambda r: (r.rating_sort, r.label))
+
+    lang_rows = [
+        AnalyticsLangRow(
+            lang=lb["lang"],
+            attempts=lb["attempts"],
+            ac_attempts=lb["ac_attempts"],
+            accuracy_pct=round((lb["ac_attempts"] / lb["attempts"]) * 100.0, 1) if lb["attempts"] > 0 else 0.0,
+        )
+        for lb in lang_acc.values()
+    ]
+    lang_rows.sort(key=lambda r: (-r.attempts, r.lang))
+
+    forecast_rows = [
+        AnalyticsDayBucket(
+            label="Due" if idx == 0 else f"D+{idx}",
+            date_iso=d.isoformat(),
+            total=forecast_counts[d.isoformat()],
+            ac=0,
+        )
+        for idx, d in enumerate(forecast_days)
+    ]
+
+    activity_rows = [
+        AnalyticsDayBucket(
+            label=d.strftime("%b %d"),
+            date_iso=d.isoformat(),
+            total=activity_map[d.isoformat()]["total"],
+            ac=activity_map[d.isoformat()]["ac"],
+        )
+        for d in activity_days
+    ]
+
+    overview = AnalyticsOverview(
+        solved_count=solved_count,
+        total_problems=total_problems,
+        total_attempts=total_attempts,
+        ac_attempts=ac_attempts,
+        accuracy_pct=round((ac_attempts / total_attempts) * 100.0, 1) if total_attempts > 0 else 0.0,
+        median_solve_sec=round(float(statistics.median(global_solve_secs)), 1) if global_solve_secs else None,
+        due_now_count=due_now_count,
+        scheduled_reviews=len(reviews_map),
+        avg_ease_factor=round(sum(ease_factors) / len(ease_factors), 2) if ease_factors else None,
+    )
+
+    return AnalyticsResponse(
+        overview=overview,
+        verdict_counts=verdict_counts,
+        topics=topic_rows,
+        ratings=rating_rows,
+        languages=lang_rows,
+        review_forecast=forecast_rows,
+        activity_14d=activity_rows,
+        generated_at_ms=now_ms,
+    )
+
+
+@app.get("/api/analytics", response_model=AnalyticsResponse)
+def get_user_analytics(session_id: Optional[str] = Depends(get_session_id)) -> AnalyticsResponse:
+    """Returns per-user Topic Mastery, Verdict Accuracy, Solve-Time, and 14-day SM-2 Analytics."""
+    return _build_user_analytics(session_id)
 
 
 _HISTORY_LOCK = threading.Lock()

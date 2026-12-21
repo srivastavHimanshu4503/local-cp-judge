@@ -104,6 +104,7 @@ def main() -> int:
         assert 'id="checker-modal"' in home_text
         assert 'id="lc-banner-review-strip"' in home_text
         assert 'data-checklist-filter="reviews"' in home_text
+        assert 'data-checklist-filter="analytics"' in home_text
         assert 'id="btn-contest-checklist"' in home_text
         assert 'id="contest-checklist-modal"' in home_text
 
@@ -633,7 +634,70 @@ def main() -> int:
             assert st_put_sc == 200 and f"{syn_cid}::A-float" in (st_put_res.get("reviews") or {})
             st_get_sc, st_get_res = _request_json(base_url, "/api/user/state", method="GET", headers=headers)
             assert st_get_sc == 200 and (st_get_res.get("reviews") or {}).get(f"{syn_cid}::A-float", {}).get("interval_days") == 6
-            print("Verified Step 3 float/token comparator, custom checkers (Standard + DOMjudge), and SM-2 state persistence!")
+
+            # Topic & SM-2 Analytics endpoint verification (skips isReference runs, computes timer median & 14d forecast)
+            hist_root = USER_WORKSPACES_ROOT / sid / syn_cid / "A-float"
+            hist_root.mkdir(parents=True, exist_ok=True)
+            now_ms_test = int(time.time() * 1000)
+            (hist_root / "submissions_history.json").write_text(
+                json.dumps([
+                    {"id": "t1", "timestamp": now_ms_test, "kind": "Submission", "suite": "all", "lang": "python", "verdict": "AC", "passed": 1, "total": 1, "maxTimeMs": 12.0, "maxMemoryMb": 8.0, "isReference": False},
+                    {"id": "t2", "timestamp": now_ms_test, "kind": "Submission", "suite": "all", "lang": "python", "verdict": "WA", "passed": 0, "total": 1, "maxTimeMs": 10.0, "maxMemoryMb": 8.0, "isReference": False},
+                    {"id": "t3", "timestamp": now_ms_test, "kind": "Submission", "suite": "all", "lang": "cpp", "verdict": "AC", "passed": 1, "total": 1, "maxTimeMs": 5.0, "maxMemoryMb": 4.0, "isReference": True},
+                ]),
+                encoding="utf-8",
+            )
+            _request_json(
+                base_url,
+                "/api/user/state",
+                method="PUT",
+                payload={
+                    "timers": {
+                        "mode": "practice",
+                        "contests": {
+                            syn_cid: {
+                                "problems": {
+                                    "A-float": {"elapsedSec": 420, "solved": True, "solvedAtSec": 420, "wrongAttempts": 1}
+                                }
+                            }
+                        },
+                    },
+                    "reviews": {
+                        f"{syn_cid}::A-float": {
+                            "key": f"{syn_cid}::A-float",
+                            "contest_id": syn_cid,
+                            "problem_id": "A-float",
+                            "repetitions": 1,
+                            "interval_days": 1,
+                            "ease_factor": 2.1,
+                            "due_at": now_ms_test - 3600 * 1000,
+                        },
+                        f"{syn_cid}::B-future": {
+                            "key": f"{syn_cid}::B-future",
+                            "contest_id": syn_cid,
+                            "problem_id": "B-future",
+                            "repetitions": 2,
+                            "interval_days": 6,
+                            "ease_factor": 2.5,
+                            "due_at": now_ms_test + 3 * 86400 * 1000,
+                        },
+                    },
+                },
+                headers=headers,
+            )
+            an_sc, an_data = _request_json(base_url, "/api/analytics", method="GET", headers=headers)
+            assert an_sc == 200, f"GET /api/analytics failed: {an_sc} {an_data}"
+            ov = an_data["overview"]
+            assert ov["total_attempts"] == 2, f"Expected 2 non-ref attempts, got {ov}"
+            assert ov["ac_attempts"] == 1 and ov["accuracy_pct"] == 50.0, f"Unexpected accuracy: {ov}"
+            assert ov["median_solve_sec"] == 420.0, f"Unexpected median solve time: {ov}"
+            assert ov["due_now_count"] == 1 and ov["scheduled_reviews"] == 2, f"Unexpected review counts: {ov}"
+            assert len(an_data["review_forecast"]) == 14 and an_data["review_forecast"][0]["total"] == 1
+            assert an_data["review_forecast"][3]["total"] == 1, f"Expected D+3 forecast bucket=1, got {an_data['review_forecast']}"
+            assert len(an_data["activity_14d"]) == 14 and an_data["activity_14d"][-1]["total"] == 2 and an_data["activity_14d"][-1]["ac"] == 1
+            assert an_data["languages"] == [{"lang": "python", "attempts": 2, "ac_attempts": 1, "accuracy_pct": 50.0}], f"Expected cpp ref excluded: {an_data['languages']}"
+            assert len(an_data["topics"]) >= 1 and len(an_data["ratings"]) >= 1
+            print("Verified Step 3 float/token comparator, custom checkers (Standard + DOMjudge), SM-2 state persistence & Analytics API!")
         finally:
             if syn_dir.exists():
                 shutil.rmtree(syn_dir, ignore_errors=True)

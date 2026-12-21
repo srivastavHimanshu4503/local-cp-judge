@@ -319,6 +319,34 @@ def run_suite() -> int:
             sc_cb == 200 and not chk_b_obj.get("enabled") and "user-a-secret-checker" not in body_cb,
             "A01 user A custom checker leaked to user B",
         )
+
+        # Cross-user analytics isolation check
+        user_a_hist_dir = test_ws_root / user_a_id / cid / pid
+        user_a_hist_dir.mkdir(parents=True, exist_ok=True)
+        (user_a_hist_dir / "submissions_history.json").write_text(
+            json.dumps([{"id": "priv_a", "timestamp": int(time.time() * 1000), "lang": "python", "verdict": "AC", "isReference": False}]),
+            encoding="utf-8",
+        )
+        _http_call(
+            base_url,
+            "/api/user/state",
+            method="PUT",
+            payload={
+                "reviews": {f"{cid}::{pid}": {"key": f"{cid}::{pid}", "ease_factor": 2.3, "due_at": int(time.time() * 1000)}},
+                "timers": {"mode": "practice", "contests": {cid: {"problems": {pid: {"elapsedSec": 300, "solved": True, "solvedAtSec": 300}}}}},
+            },
+            headers={"X-CSRF-Token": csrf_a},
+            opener=opener_a,
+        )
+        sc_an_b, body_an_b, _ = _http_call(base_url, "/api/analytics", opener=opener_b)
+        an_b = json.loads(body_an_b)
+        _require(
+            sc_an_b == 200
+            and an_b["overview"]["total_attempts"] == 0
+            and an_b["overview"]["scheduled_reviews"] == 0
+            and an_b["overview"]["median_solve_sec"] is None,
+            f"A01 user A analytics leaked to user B: {an_b['overview']}",
+        )
         print("[PASS] A01 Broken Access Control")
 
         # ------------------------------------------------------------------

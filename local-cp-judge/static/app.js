@@ -147,6 +147,8 @@ const state = {
   solutionSelectedVariant: { python: 0, java: 0, cpp: 0 },
   checklistFilter: "all",
   checklistSearch: "",
+  analyticsSort: "weakest",
+  analyticsCache: null,
   compareModeByProblem: {},
   reviews: {},
   activeCheckerConfig: null,
@@ -1594,6 +1596,318 @@ function openContestChecklistModal() {
   refreshIcons();
 }
 
+function openChecklistModalTab(filterTab = "all") {
+  state.checklistFilter = filterTab || "all";
+  document.querySelectorAll(".checklist-filter-btn").forEach((b) => {
+    const isAct = (b.dataset.checklistFilter || "all") === state.checklistFilter;
+    b.classList.toggle("active", isAct);
+    b.setAttribute("aria-selected", isAct ? "true" : "false");
+  });
+  if (state.checklistFilter === "analytics") {
+    state.analyticsCache = null;
+  }
+  openContestChecklistModal();
+}
+
+function formatAnalyticsDuration(sec) {
+  if (!Number.isFinite(Number(sec)) || Number(sec) <= 0) return "—";
+  const total = Math.round(Number(sec));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m ${String(s).padStart(2, "0")}s`;
+}
+
+function renderAnalyticsVerticalBars(buckets, mode) {
+  const safeBuckets = Array.isArray(buckets) ? buckets : [];
+  const maxVal = Math.max(1, ...safeBuckets.map((b) => Number(b.total || 0)));
+  return safeBuckets
+    .map((b, idx) => {
+      const total = Number(b.total || 0);
+      const ac = Number(b.ac || 0);
+      const totalPct = total > 0 ? Math.max(8, Math.round((total / maxVal) * 100)) : 0;
+      const acPct = ac > 0 ? Math.max(8, Math.round((ac / maxVal) * 100)) : 0;
+      const shortLabel = mode === "activity"
+        ? (idx === 13 ? "Now" : (idx % 3 === 0 ? (b.label || "").split(" ")[1] || b.label : ""))
+        : (idx === 0 ? "Due" : (idx % 2 === 1 ? b.label : ""));
+      const ariaText = mode === "activity"
+        ? `${b.date_iso || b.label}: ${total} submissions, ${ac} accepted`
+        : `${b.label} (${b.date_iso}): ${total} review${total === 1 ? "" : "s"} due`;
+      const fillHtml = mode === "activity"
+        ? `<div class="analytics-bar-fill is-total" style="height:${totalPct}%;"></div>` +
+          (ac > 0 ? `<div class="analytics-bar-fill is-ac" style="height:${acPct}%;"></div>` : "")
+        : `<div class="analytics-bar-fill${idx === 0 && total > 0 ? " is-due" : ""}" style="height:${totalPct}%;"></div>`;
+      return `
+        <div class="analytics-bar-col" title="${escapeHtml(ariaText)}" aria-label="${escapeHtml(ariaText)}">
+          <span class="analytics-bar-count">${total > 0 ? total : ""}</span>
+          <div class="analytics-bar-track">${fillHtml}</div>
+          <span class="analytics-bar-label">${escapeHtml(shortLabel)}</span>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderAnalyticsHorizontalRows(items, labelFn, metaFn, pctFn, toneFn) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return `<div class="analytics-status-msg">No data recorded yet.</div>`;
+  }
+  return `
+    <div class="analytics-hlist">
+      ${items
+        .map((item) => {
+          const pct = Math.max(0, Math.min(100, Number(pctFn(item) || 0)));
+          const tone = toneFn ? toneFn(item) : "";
+          return `
+            <div class="analytics-hrow">
+              <span class="analytics-hrow-label" title="${escapeHtml(labelFn(item))}">${escapeHtml(labelFn(item))}</span>
+              <div class="analytics-progress-mini-track">
+                <div class="analytics-progress-mini-fill${tone ? " " + tone : ""}" style="width:${pct}%;"></div>
+              </div>
+              <span class="analytics-hrow-meta">${escapeHtml(metaFn(item))}</span>
+            </div>
+          `;
+        })
+        .join("")}
+    </div>
+  `;
+}
+
+function renderAnalyticsDashboardContent(data, query) {
+  const grid = elements.contestChecklistGrid;
+  if (!grid || !data || state.checklistFilter !== "analytics") return;
+
+  const ov = data.overview || {};
+  const verdicts = data.verdict_counts || {};
+  const solvedPct = ov.total_problems > 0 ? Math.round((ov.solved_count / ov.total_problems) * 100) : 0;
+  const verdictOrder = ["AC", "WA", "TLE", "MLE", "RE", "CE"];
+  const verdictChips = verdictOrder
+    .filter((v) => Number(verdicts[v] || 0) > 0)
+    .map((v) => {
+      const cls = v === "AC" ? " is-ac" : (v === "WA" || v === "RE" ? " is-wa" : (v === "TLE" || v === "CE" ? " is-tle" : ""));
+      return `<span class="analytics-verdict-chip${cls}">${v}: ${Number(verdicts[v])}</span>`;
+    })
+    .join("");
+
+  let topics = Array.isArray(data.topics) ? data.topics.slice() : [];
+  if (query) {
+    topics = topics.filter((t) => (t.tag || "").toLowerCase().includes(query) || (t.sample_label || "").toLowerCase().includes(query));
+  }
+  const sortKey = state.analyticsSort || "weakest";
+  if (sortKey === "attempted") {
+    topics.sort((a, b) => Number(b.attempts || 0) - Number(a.attempts || 0) || Number(b.total || 0) - Number(a.total || 0));
+  } else if (sortKey === "solved") {
+    topics.sort((a, b) => Number(b.solved || 0) - Number(a.solved || 0) || Number(b.total || 0) - Number(a.total || 0));
+  } else {
+    topics.sort((a, b) => Number(b.weakness_score || 0) - Number(a.weakness_score || 0) || Number(b.due_count || 0) - Number(a.due_count || 0));
+  }
+
+  const topicRowsHtml = topics.length > 0
+    ? topics
+        .map((t) => {
+          const pct = t.total > 0 ? Math.round((t.solved / t.total) * 100) : 0;
+          const accText = t.accuracy_pct !== null && t.accuracy_pct !== undefined ? `${Number(t.accuracy_pct).toFixed(0)}%` : "—";
+          const accTone = t.accuracy_pct === null || t.accuracy_pct === undefined ? "" : (t.accuracy_pct < 50 ? "is-red" : (t.accuracy_pct < 80 ? "is-amber" : ""));
+          const isWeak = (t.attempts > 0 && Number(t.accuracy_pct) < 60) || Number(t.due_count || 0) > 0 || (t.avg_ease_factor && Number(t.avg_ease_factor) < 2.2);
+          const jumpBtn = t.sample_contest_id && t.sample_problem_id
+            ? `<button type="button" class="analytics-topic-jump" data-jump-cid="${escapeHtml(t.sample_contest_id)}" data-jump-pid="${escapeHtml(t.sample_problem_id)}" title="Open ${escapeHtml(t.sample_label || t.sample_problem_id)}">Practice</button>`
+            : "—";
+          return `
+            <tr>
+              <td>
+                <span class="analytics-tag-cell">
+                  <span>${escapeHtml(t.tag)}</span>
+                  ${isWeak ? `<span class="analytics-weak-pill">Focus</span>` : ""}
+                </span>
+              </td>
+              <td>
+                <div class="analytics-progress-mini">
+                  <div class="analytics-progress-mini-track">
+                    <div class="analytics-progress-mini-fill${accTone ? " " + accTone : ""}" style="width:${pct}%;"></div>
+                  </div>
+                  <span>${t.solved}/${t.total}</span>
+                </div>
+              </td>
+              <td>${accText}${t.attempts > 0 ? ` <span style="color:var(--text-muted)">(${t.ac_attempts}/${t.attempts})</span>` : ""}</td>
+              <td>${formatAnalyticsDuration(t.median_solve_sec)}</td>
+              <td>${t.avg_ease_factor !== null && t.avg_ease_factor !== undefined ? Number(t.avg_ease_factor).toFixed(2) : "—"}</td>
+              <td>${Number(t.due_count || 0) > 0 ? `<span class="review-due-pill">${t.due_count}</span>` : "0"}</td>
+              <td>${jumpBtn}</td>
+            </tr>
+          `;
+        })
+        .join("")
+    : `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:16px;">No matching topics found.</td></tr>`;
+
+  const ratingsHtml = renderAnalyticsHorizontalRows(
+    data.ratings || [],
+    (r) => r.label,
+    (r) => `${r.solved}/${r.total}${r.accuracy_pct !== null && r.accuracy_pct !== undefined ? ` · ${Number(r.accuracy_pct).toFixed(0)}%` : ""}`,
+    (r) => (r.total > 0 ? (r.solved / r.total) * 100 : 0),
+    (r) => (r.accuracy_pct !== null && r.accuracy_pct < 50 ? "is-red" : (r.accuracy_pct !== null && r.accuracy_pct < 80 ? "is-amber" : ""))
+  );
+
+  const langHtml = renderAnalyticsHorizontalRows(
+    data.languages || [],
+    (l) => (l.lang === "cpp" ? "C++" : (l.lang === "java" ? "Java" : "Python")),
+    (l) => `${l.ac_attempts}/${l.attempts} (${Number(l.accuracy_pct).toFixed(0)}%)`,
+    (l) => l.accuracy_pct,
+    (l) => (l.accuracy_pct < 50 ? "is-red" : (l.accuracy_pct < 80 ? "is-amber" : ""))
+  );
+
+  const wrap = document.createElement("div");
+  wrap.className = "analytics-dashboard";
+  wrap.innerHTML = `
+    <div class="analytics-kpi-grid">
+      <div class="analytics-kpi-card">
+        <span class="analytics-kpi-label">Solved Problems</span>
+        <span class="analytics-kpi-value">${Number(ov.solved_count || 0)} / ${Number(ov.total_problems || 0)}</span>
+        <span class="analytics-kpi-sub">${solvedPct}% completed overall</span>
+      </div>
+      <div class="analytics-kpi-card">
+        <span class="analytics-kpi-label">Submit Accuracy</span>
+        <span class="analytics-kpi-value">${Number(ov.total_attempts || 0) > 0 ? `${Number(ov.accuracy_pct || 0).toFixed(1)}%` : "—"}</span>
+        <span class="analytics-kpi-sub">${Number(ov.ac_attempts || 0)} AC / ${Number(ov.total_attempts || 0)} attempts</span>
+        ${verdictChips ? `<div class="analytics-verdict-strip">${verdictChips}</div>` : ""}
+      </div>
+      <div class="analytics-kpi-card">
+        <span class="analytics-kpi-label">Median Solve Time</span>
+        <span class="analytics-kpi-value">${formatAnalyticsDuration(ov.median_solve_sec)}</span>
+        <span class="analytics-kpi-sub">Across timed solved problems</span>
+      </div>
+      <div class="analytics-kpi-card">
+        <span class="analytics-kpi-label">SM-2 Queue Health</span>
+        <span class="analytics-kpi-value">${Number(ov.due_now_count || 0)} Due</span>
+        <span class="analytics-kpi-sub">${Number(ov.scheduled_reviews || 0)} scheduled &bull; Avg EF ${ov.avg_ease_factor !== null && ov.avg_ease_factor !== undefined ? Number(ov.avg_ease_factor).toFixed(2) : "—"}</span>
+      </div>
+    </div>
+
+    <div class="analytics-charts-grid">
+      <section class="analytics-panel" aria-label="14-day SM-2 review forecast">
+        <div class="analytics-panel-head">
+          <h3 class="analytics-panel-title">SM-2 Review Forecast (14 Days)</h3>
+          <span class="analytics-panel-meta">Due today + upcoming load</span>
+        </div>
+        <div class="analytics-bar-chart" role="img" aria-label="14-day SM-2 review forecast chart">
+          ${renderAnalyticsVerticalBars(data.review_forecast, "forecast")}
+        </div>
+      </section>
+      <section class="analytics-panel" aria-label="14-day submission activity">
+        <div class="analytics-panel-head">
+          <h3 class="analytics-panel-title">Submission Activity (14 Days)</h3>
+          <span class="analytics-panel-meta">Blue: total &bull; Green: AC</span>
+        </div>
+        <div class="analytics-bar-chart" role="img" aria-label="14-day submission activity chart">
+          ${renderAnalyticsVerticalBars(data.activity_14d, "activity")}
+        </div>
+      </section>
+    </div>
+
+    <section class="analytics-panel" aria-label="Topic mastery and weakness breakdown">
+      <div class="analytics-panel-head">
+        <h3 class="analytics-panel-title">Topic Mastery &amp; Weaknesses</h3>
+        <div class="analytics-topic-toolbar">
+          <label for="analytics-sort-select" class="sr-only">Sort topics</label>
+          <select id="analytics-sort-select" class="analytics-sort-select">
+            <option value="weakest"${sortKey === "weakest" ? " selected" : ""}>Weakest First</option>
+            <option value="attempted"${sortKey === "attempted" ? " selected" : ""}>Most Attempted</option>
+            <option value="solved"${sortKey === "solved" ? " selected" : ""}>Most Solved</option>
+          </select>
+          <button type="button" id="btn-refresh-analytics" class="btn btn-xs btn-outline-subtle">Refresh</button>
+        </div>
+      </div>
+      <div class="analytics-table-wrap">
+        <table class="analytics-table">
+          <thead>
+            <tr>
+              <th scope="col">Tag</th>
+              <th scope="col">Solved</th>
+              <th scope="col">Accuracy</th>
+              <th scope="col">Median Time</th>
+              <th scope="col">Avg EF</th>
+              <th scope="col">Due</th>
+              <th scope="col">Action</th>
+            </tr>
+          </thead>
+          <tbody>${topicRowsHtml}</tbody>
+        </table>
+      </div>
+    </section>
+
+    <div class="analytics-split-grid">
+      <section class="analytics-panel" aria-label="Difficulty rating breakdown">
+        <div class="analytics-panel-head">
+          <h3 class="analytics-panel-title">By Difficulty Rating</h3>
+          <span class="analytics-panel-meta">Solved / Total &bull; Accuracy</span>
+        </div>
+        ${ratingsHtml}
+      </section>
+      <section class="analytics-panel" aria-label="Language breakdown">
+        <div class="analytics-panel-head">
+          <h3 class="analytics-panel-title">By Language</h3>
+          <span class="analytics-panel-meta">AC / Attempts</span>
+        </div>
+        ${langHtml}
+      </section>
+    </div>
+  `;
+
+  grid.innerHTML = "";
+  grid.appendChild(wrap);
+
+  const sortSelect = wrap.querySelector("#analytics-sort-select");
+  if (sortSelect) {
+    sortSelect.addEventListener("change", (e) => {
+      state.analyticsSort = e.target.value || "weakest";
+      renderAnalyticsDashboardContent(data, (state.checklistSearch || "").trim().toLowerCase());
+    });
+  }
+  const refreshBtn = wrap.querySelector("#btn-refresh-analytics");
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", () => {
+      state.analyticsCache = null;
+      renderAnalyticsModalView((state.checklistSearch || "").trim().toLowerCase(), true);
+    });
+  }
+  wrap.querySelectorAll(".analytics-topic-jump").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const cid = btn.dataset.jumpCid;
+      const pid = btn.dataset.jumpPid;
+      if (!cid || !pid) return;
+      elements.contestChecklistModal.style.display = "none";
+      await selectContest(cid, pid);
+    });
+  });
+
+  refreshIcons();
+}
+
+async function renderAnalyticsModalView(query, forceRefresh = false) {
+  const grid = elements.contestChecklistGrid;
+  if (!grid) return;
+
+  if (!forceRefresh && state.analyticsCache && (Date.now() - Number(state.analyticsCache.fetchedAt || 0)) < 15000) {
+    renderAnalyticsDashboardContent(state.analyticsCache.data, query);
+    return;
+  }
+
+  grid.innerHTML = `<div class="analytics-dashboard"><div class="analytics-status-msg" role="status" aria-live="polite">Loading topic &amp; SM-2 analytics...</div></div>`;
+  try {
+    const res = await fetch("/api/analytics");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    state.analyticsCache = { data, fetchedAt: Date.now() };
+    if (state.checklistFilter === "analytics") {
+      renderAnalyticsDashboardContent(data, (state.checklistSearch || "").trim().toLowerCase());
+    }
+  } catch (err) {
+    if (state.checklistFilter === "analytics") {
+      grid.innerHTML = `<div class="analytics-dashboard"><div class="analytics-status-msg" role="status" aria-live="polite">Failed to load analytics. Click Refresh or reopen the tab.</div></div>`;
+    }
+  }
+}
+
 function renderContestChecklistModal() {
   if (!elements.contestChecklistGrid) return;
   updateReviewDueBadge();
@@ -1639,6 +1953,10 @@ function renderContestChecklistModal() {
   elements.contestChecklistGrid.innerHTML = "";
   if (filterMode === "reviews") {
     renderReviewQueueModalView(query);
+    return;
+  }
+  if (filterMode === "analytics") {
+    renderAnalyticsModalView(query);
     return;
   }
   contests.forEach((contest) => {
@@ -5749,7 +6067,8 @@ function buildCommandPaletteItems(query) {
     { type: "action", badge: "MODE", title: `Switch to ${state.timer.mode === "contest" ? "Practice" : "Virtual Contest"} Mode`, meta: "Mode Toggle", run: () => switchTimerMode() },
     { type: "action", badge: "ROUND", title: "Open Virtual Contest Standings & Timer", meta: "Standings", run: () => openTimerBreakdownModal() },
     { type: "action", badge: "VIZ", title: "Open AlgoLens DSA Visualizer (Graphs / DP / Recursion)", meta: "Visualizer", run: () => openVisualizerModal() },
-    { type: "action", badge: "LIST", title: "Open Contest Completion Checklist", meta: "Checklist", run: () => openContestChecklistModal() },
+    { type: "action", badge: "LIST", title: "Open Contest Completion Checklist", meta: "Checklist", run: () => openChecklistModalTab("all") },
+    { type: "action", badge: "STAT", title: "Open Topic & SM-2 Analytics", meta: "Analytics", run: () => openChecklistModalTab("analytics") },
     { type: "action", badge: "MOCK", title: "Generate Fresh 4-Question Mock Quiz", meta: "Mock Quiz", run: () => generateNewMockQuiz() },
     { type: "action", badge: "ZIP", title: "Export All Solved Solutions (.zip)", meta: "Backup", run: () => exportSolvedArchive() },
   ];

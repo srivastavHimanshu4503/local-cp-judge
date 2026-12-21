@@ -572,3 +572,84 @@ class UserStatePayload(BaseModel):
     reviews: Optional[dict[str, Any]] = None
     cf_handle: Optional[str] = None
     updated_at: Optional[int] = None
+
+
+class AnalyticsOverview(BaseModel):
+    """High-level KPI summary across all contests, practice sheets, submissions, and SM-2 queue."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    solved_count: int = 0
+    total_problems: int = 0
+    total_attempts: int = 0
+    ac_attempts: int = 0
+    accuracy_pct: float = 0.0
+    median_solve_sec: Optional[float] = None
+    due_now_count: int = 0
+    scheduled_reviews: int = 0
+    avg_ease_factor: Optional[float] = None
+
+
+class AnalyticsTopicRow(BaseModel):
+    """Aggregated mastery and weakness metrics for a single problem tag."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    tag: str
+    solved: int = 0
+    total: int = 0
+    attempts: int = 0
+    ac_attempts: int = 0
+    accuracy_pct: Optional[float] = None
+    median_solve_sec: Optional[float] = None
+    avg_ease_factor: Optional[float] = None
+    due_count: int = 0
+    weakness_score: float = 0.0
+    sample_contest_id: str = ""
+    sample_problem_id: str = ""
+    sample_label: str = ""
+
+
+class AnalyticsRatingRow(BaseModel):
+    """Aggregated metrics bucketed by problem difficulty rating."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    label: str
+    rating_sort: int = 999999
+    solved: int = 0
+    total: int = 0
+    attempts: int = 0
+    ac_attempts: int = 0
+    accuracy_pct: Optional[float] = None
+
+
+class AnalyticsLangRow(BaseModel):
+    """Submission accuracy breakdown by programming language."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    lang: str
+    attempts: int = 0
+    ac_attempts: int = 0
+    accuracy_pct: float = 0.0
+
+
+class AnalyticsDayBucket(BaseModel):
+    """Daily time-series bucket for submission activity or SM-2 review forecast."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    label: str
+    date_iso: str = ""
+    total: int = 0
+    ac: int = 0
+
+
+class AnalyticsResponse(BaseModel):
+    """Complete per-user Topic & SM-2 Analytics payload returned by GET /api/analytics."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    overview: AnalyticsOverview = Field(default_factory=AnalyticsOverview)
+    verdict_counts: dict[str, int] = Field(default_factory=dict)
+    topics: list[AnalyticsTopicRow] = Field(default_factory=list)
+    ratings: list[AnalyticsRatingRow] = Field(default_factory=list)
+    languages: list[AnalyticsLangRow] = Field(default_factory=list)
+    review_forecast: list[AnalyticsDayBucket] = Field(default_factory=list)
+    activity_14d: list[AnalyticsDayBucket] = Field(default_factory=list)
+    generated_at_ms: int = 0
