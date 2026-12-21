@@ -595,17 +595,35 @@ const elements = {
   // Stress Tester Elements
   viewStress: document.getElementById("view-stress"),
   stressRefSelect: document.getElementById("stress-ref-select"),
+  stressCompareMode: document.getElementById("stress-compare-mode"),
   stressIterations: document.getElementById("stress-iterations"),
+  stressSeedInput: document.getElementById("stress-seed-input"),
   btnRunStress: document.getElementById("btn-run-stress"),
+  stressGeneratorPanel: document.getElementById("stress-generator-panel"),
+  stressGenActiveBadge: document.getElementById("stress-gen-active-badge"),
+  stressGenLang: document.getElementById("stress-gen-lang"),
+  stressGenEnabled: document.getElementById("stress-gen-enabled"),
+  btnInsertGenStarter: document.getElementById("btn-insert-gen-starter"),
+  btnSaveGenerator: document.getElementById("btn-save-generator"),
+  stressGenEditor: document.getElementById("stress-gen-editor"),
+  stressGenStatus: document.getElementById("stress-gen-status"),
   stressResultsBox: document.getElementById("stress-results-box"),
   stressStatusBadge: document.getElementById("stress-status-badge"),
   stressStatusText: document.getElementById("stress-status-text"),
+  stressMetaRow: document.getElementById("stress-meta-row"),
+  stressMetaSeed: document.getElementById("stress-meta-seed"),
+  stressMetaGen: document.getElementById("stress-meta-gen"),
+  stressMetaMode: document.getElementById("stress-meta-mode"),
+  btnReplayStressSeed: document.getElementById("btn-replay-stress-seed"),
   stressCounterexampleDetails: document.getElementById("stress-counterexample-details"),
   stressInputContent: document.getElementById("stress-input-content"),
   stressActualContent: document.getElementById("stress-actual-content"),
+  stressExpectedGroup: document.getElementById("stress-expected-group"),
   stressExpectedContent: document.getElementById("stress-expected-content"),
   stressDiffGroup: document.getElementById("stress-diff-group"),
   stressDiffContent: document.getElementById("stress-diff-content"),
+  stressTranscriptGroup: document.getElementById("stress-transcript-group"),
+  stressTranscriptContent: document.getElementById("stress-transcript-content"),
   btnPinStressInput: document.getElementById("btn-pin-stress-input"),
   btnCopyStressInput: document.getElementById("btn-copy-stress-input"),
   btnCopyStressActual: document.getElementById("btn-copy-stress-actual"),
@@ -4014,6 +4032,7 @@ async function selectProblem(problemId) {
   // Populate reference submissions selector
   populateReferenceSelector(problem.reference_submissions);
   populateStressRefSelector(problem.reference_submissions);
+  loadProblemGeneratorConfig(state.activeContestId, problemId);
 
   // Load sample tests & custom tests for this problem
   state.sampleTests = [];
@@ -4756,45 +4775,7 @@ function selectTestcaseDetail(tc) {
     }
   }
 
-  if (elements.lcTranscriptGroup && elements.lcTranscriptContent) {
-    const rawTx = typeof tc.interaction_transcript === "string" ? tc.interaction_transcript.trim() : "";
-    if (rawTx) {
-      elements.lcTranscriptGroup.style.display = "flex";
-      elements.lcTranscriptContent.innerHTML = "";
-      rawTx.split("\n").forEach((line) => {
-        if (line.startsWith("... [interaction transcript truncated]")) {
-          const note = document.createElement("div");
-          note.className = "transcript-trunc";
-          note.textContent = line;
-          elements.lcTranscriptContent.appendChild(note);
-          return;
-        }
-        const row = document.createElement("div");
-        row.className = "transcript-line";
-        if (line.startsWith("[I->S] ")) {
-          const badge = document.createElement("span");
-          badge.className = "transcript-dir transcript-dir-int";
-          badge.textContent = "I→S";
-          const txt = document.createElement("span");
-          txt.textContent = line.slice(7);
-          row.append(badge, txt);
-        } else if (line.startsWith("[S->I] ")) {
-          const badge = document.createElement("span");
-          badge.className = "transcript-dir transcript-dir-sol";
-          badge.textContent = "S→I";
-          const txt = document.createElement("span");
-          txt.textContent = line.slice(7);
-          row.append(badge, txt);
-        } else {
-          row.textContent = line;
-        }
-        elements.lcTranscriptContent.appendChild(row);
-      });
-    } else {
-      elements.lcTranscriptGroup.style.display = "none";
-      elements.lcTranscriptContent.innerHTML = "";
-    }
-  }
+  renderInteractionTranscript(elements.lcTranscriptGroup, elements.lcTranscriptContent, tc.interaction_transcript);
 
   // Update Visual Side-by-Side Diff and Whitespace Inspector
   updateDiffViewer(tc.expected_preview || "", tc.actual_preview || "");
@@ -5174,6 +5155,174 @@ async function resetAllSampleCases() {
 // Automated Differential Stress Testing
 // =====================================================================
 
+// =====================================================================
+// Stress Tester & Custom Seeded Generator
+// =====================================================================
+
+let _lastStressSeed = null;
+
+function renderInteractionTranscript(groupEl, contentEl, rawTranscript) {
+  if (!groupEl || !contentEl) return;
+  const rawTx = typeof rawTranscript === "string" ? rawTranscript.trim() : "";
+  if (!rawTx) {
+    groupEl.style.display = "none";
+    contentEl.innerHTML = "";
+    return;
+  }
+  groupEl.style.display = "flex";
+  contentEl.innerHTML = "";
+  rawTx.split("\n").forEach((line) => {
+    if (line.startsWith("... [interaction transcript truncated]")) {
+      const note = document.createElement("div");
+      note.className = "transcript-trunc";
+      note.textContent = line;
+      contentEl.appendChild(note);
+      return;
+    }
+    const row = document.createElement("div");
+    row.className = "transcript-line";
+    if (line.startsWith("[I->S] ")) {
+      const badge = document.createElement("span");
+      badge.className = "transcript-dir transcript-dir-int";
+      badge.textContent = "I→S";
+      const txt = document.createElement("span");
+      txt.textContent = line.slice(7);
+      row.append(badge, txt);
+    } else if (line.startsWith("[S->I] ")) {
+      const badge = document.createElement("span");
+      badge.className = "transcript-dir transcript-dir-sol";
+      badge.textContent = "S→I";
+      const txt = document.createElement("span");
+      txt.textContent = line.slice(7);
+      row.append(badge, txt);
+    } else {
+      row.textContent = line;
+    }
+    contentEl.appendChild(row);
+  });
+}
+
+function setStressGenStatus(msg, kind = "") {
+  if (!elements.stressGenStatus) return;
+  if (!msg) {
+    elements.stressGenStatus.textContent = "";
+    elements.stressGenStatus.className = "checker-modal-status";
+    return;
+  }
+  elements.stressGenStatus.textContent = msg;
+  elements.stressGenStatus.className = `checker-modal-status${kind ? " is-" + kind : ""}`;
+}
+
+function getGeneratorStarterCode(lang) {
+  if (lang === "cpp") {
+    return [
+      "#include <bits/stdc++.h>",
+      "using namespace std;",
+      "",
+      "// Seeded stress-test generator: argv[1] is a deterministic integer seed.",
+      "int main(int argc, char** argv) {",
+      "    unsigned long long seed = (argc > 1) ? stoull(argv[1]) : 1ULL;",
+      "    mt19937_64 rng(seed);",
+      "    auto rand_int = [&](long long l, long long r) {",
+      "        return uniform_int_distribution<long long>(l, r)(rng);",
+      "    };",
+      "    int n = (int)rand_int(1, 10);",
+      "    cout << n << '\\n';",
+      "    for (int i = 0; i < n; ++i) {",
+      "        cout << rand_int(1, 20) << (i + 1 == n ? '\\n' : ' ');",
+      "    }",
+      "    return 0;",
+      "}",
+    ].join("\n");
+  }
+  if (lang === "java") {
+    return [
+      "import java.util.*;",
+      "",
+      "public class Gen {",
+      "    public static void main(String[] args) {",
+      "        long seed = args.length > 0 ? Long.parseLong(args[0]) : 1L;",
+      "        Random rng = new Random(seed);",
+      "        int n = 1 + rng.nextInt(10);",
+      "        System.out.println(n);",
+      "        StringBuilder sb = new StringBuilder();",
+      "        for (int i = 0; i < n; i++) {",
+      "            if (i > 0) sb.append(' ');",
+      "            sb.append(1 + rng.nextInt(20));",
+      "        }",
+      "        System.out.println(sb);",
+      "    }",
+      "}",
+    ].join("\n");
+  }
+  return [
+    "import random",
+    "import sys",
+    "",
+    "# Seeded stress-test generator: sys.argv[1] is a deterministic integer seed.",
+    "seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1",
+    "rng = random.Random(seed)",
+    "n = rng.randint(1, 10)",
+    "arr = [rng.randint(1, 20) for _ in range(n)]",
+    "print(n)",
+    "print(' '.join(map(str, arr)))",
+  ].join("\n");
+}
+
+async function loadProblemGeneratorConfig(contestId, problemId, langOverride = null) {
+  if (!contestId || !problemId) return;
+  try {
+    const qs = langOverride ? `?lang=${encodeURIComponent(langOverride)}` : "";
+    const res = await fetch(
+      `/api/problems/${encodeURIComponent(contestId)}/${encodeURIComponent(problemId)}/generator${qs}`
+    );
+    if (!res.ok) return;
+    const data = await res.json();
+    if (state.activeContestId !== contestId || state.activeProblemId !== problemId) return;
+    if (elements.stressGenLang && !langOverride) elements.stressGenLang.value = data.lang || "python";
+    if (elements.stressGenEnabled) elements.stressGenEnabled.checked = Boolean(data.enabled);
+    if (elements.stressGenEditor) elements.stressGenEditor.value = data.code || "";
+    if (elements.stressGenActiveBadge) {
+      elements.stressGenActiveBadge.style.display = data.enabled ? "inline-flex" : "none";
+    }
+  } catch (e) {}
+}
+
+async function saveGeneratorConfig() {
+  if (!state.activeContestId || !state.activeProblemId) return;
+  const lang = (elements.stressGenLang && elements.stressGenLang.value) || "python";
+  const enabled = Boolean(elements.stressGenEnabled && elements.stressGenEnabled.checked);
+  const code = (elements.stressGenEditor && elements.stressGenEditor.value) || "";
+  if (elements.btnSaveGenerator) elements.btnSaveGenerator.disabled = true;
+  setStressGenStatus("Saving generator...");
+  try {
+    const res = await fetch(
+      `/api/problems/${encodeURIComponent(state.activeContestId)}/${encodeURIComponent(state.activeProblemId)}/generator`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lang, enabled, code }),
+      }
+    );
+    const data = await res.json();
+    if (!res.ok) {
+      setStressGenStatus(data.detail || `Failed to save generator (HTTP ${res.status}).`, "error");
+      return;
+    }
+    if (elements.stressGenActiveBadge) {
+      elements.stressGenActiveBadge.style.display = data.enabled ? "inline-flex" : "none";
+    }
+    setStressGenStatus(
+      data.enabled ? `Saved ${lang} generator and enabled for stress tests.` : `${lang} generator saved (disabled).`,
+      "success"
+    );
+  } catch (err) {
+    setStressGenStatus(`Failed to save generator: ${err.message}`, "error");
+  } finally {
+    if (elements.btnSaveGenerator) elements.btnSaveGenerator.disabled = false;
+  }
+}
+
 async function runStressTest() {
   if (!state.activeContestId || !state.activeProblemId) return;
 
@@ -5192,11 +5341,18 @@ async function runStressTest() {
   elements.stressResultsBox.style.display = "flex";
   elements.stressStatusBadge.className = "verdict-badge verdict-empty";
   elements.stressStatusBadge.textContent = "Running";
-  elements.stressStatusText.textContent = "Fuzzing testcases against brute-force reference...";
+  elements.stressStatusText.textContent = "Fuzzing testcases...";
   elements.stressCounterexampleDetails.style.display = "none";
+  if (elements.stressMetaRow) elements.stressMetaRow.style.display = "none";
+  renderInteractionTranscript(elements.stressTranscriptGroup, elements.stressTranscriptContent, "");
 
   const refVal = elements.stressRefSelect ? elements.stressRefSelect.value : "";
-  const iters = parseInt(elements.stressIterations ? elements.stressIterations.value : 50) || 50;
+  const cmpOverride = elements.stressCompareMode ? elements.stressCompareMode.value : "";
+  const compareMode = cmpOverride || getActiveCompareMode() || "auto";
+  const iters = parseInt(elements.stressIterations ? elements.stressIterations.value : 50, 10) || 50;
+  const rawSeed = elements.stressSeedInput ? elements.stressSeedInput.value.trim() : "";
+  const parsedSeed = rawSeed !== "" ? parseInt(rawSeed, 10) : null;
+  const seed = (parsedSeed !== null && Number.isFinite(parsedSeed)) ? parsedSeed : null;
 
   try {
     const res = await fetch(`/api/problems/${state.activeContestId}/${state.activeProblemId}/stress-test`, {
@@ -5208,11 +5364,35 @@ async function runStressTest() {
         lang: state.activeLang,
         brute_ref: refVal || null,
         max_iterations: iters,
+        compare_mode: compareMode,
+        use_generator: true,
+        seed,
       }),
     });
 
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Stress test request failed");
+
+    _lastStressSeed = (typeof data.seed === "number") ? data.seed : null;
+    if (elements.stressMetaRow) {
+      const hasMeta = _lastStressSeed !== null || data.generator_used || data.compare_mode;
+      elements.stressMetaRow.style.display = hasMeta ? "flex" : "none";
+      if (elements.stressMetaSeed) {
+        elements.stressMetaSeed.textContent = _lastStressSeed !== null ? `Seed: ${_lastStressSeed}` : "";
+        elements.stressMetaSeed.style.display = _lastStressSeed !== null ? "inline-flex" : "none";
+      }
+      if (elements.stressMetaGen) {
+        elements.stressMetaGen.textContent = data.generator_used ? `Gen: ${data.generator_used}` : "";
+        elements.stressMetaGen.style.display = data.generator_used ? "inline-flex" : "none";
+      }
+      if (elements.stressMetaMode) {
+        elements.stressMetaMode.textContent = data.compare_mode ? `Mode: ${data.compare_mode}` : "";
+        elements.stressMetaMode.style.display = data.compare_mode ? "inline-flex" : "none";
+      }
+      if (elements.btnReplayStressSeed) {
+        elements.btnReplayStressSeed.style.display = (data.status === "mismatch" && _lastStressSeed !== null) ? "inline-flex" : "none";
+      }
+    }
 
     if (data.status === "passed") {
       elements.stressStatusBadge.className = "verdict-badge verdict-ac";
@@ -5227,7 +5407,11 @@ async function runStressTest() {
 
       if (elements.stressInputContent) elements.stressInputContent.textContent = data.input_text || "(empty)";
       if (elements.stressActualContent) elements.stressActualContent.textContent = data.actual_output || "(empty)";
-      if (elements.stressExpectedContent) elements.stressExpectedContent.textContent = data.expected_output || "(empty)";
+      if (elements.stressExpectedGroup) {
+        const showExp = Boolean(data.expected_output);
+        elements.stressExpectedGroup.style.display = showExp ? "flex" : "none";
+        if (showExp && elements.stressExpectedContent) elements.stressExpectedContent.textContent = data.expected_output;
+      }
       if (elements.stressDiffGroup && elements.stressDiffContent) {
         if (data.diff_message) {
           elements.stressDiffGroup.style.display = "flex";
@@ -5236,6 +5420,7 @@ async function runStressTest() {
           elements.stressDiffGroup.style.display = "none";
         }
       }
+      renderInteractionTranscript(elements.stressTranscriptGroup, elements.stressTranscriptContent, data.interaction_transcript);
     } else {
       elements.stressStatusBadge.className = "verdict-badge verdict-ce";
       elements.stressStatusBadge.textContent = "Error";
@@ -7112,6 +7297,33 @@ function initEventListeners() {
   // Stress Testing Actions
   if (elements.btnRunStress) {
     elements.btnRunStress.addEventListener("click", runStressTest);
+  }
+  if (elements.btnInsertGenStarter) {
+    elements.btnInsertGenStarter.addEventListener("click", () => {
+      if (!elements.stressGenEditor) return;
+      const lang = (elements.stressGenLang && elements.stressGenLang.value) || "python";
+      elements.stressGenEditor.value = getGeneratorStarterCode(lang);
+      setStressGenStatus("Inserted seeded generator starter. Edit and click Save Generator.", "success");
+    });
+  }
+  if (elements.btnSaveGenerator) {
+    elements.btnSaveGenerator.addEventListener("click", saveGeneratorConfig);
+  }
+  if (elements.stressGenLang) {
+    elements.stressGenLang.addEventListener("change", () => {
+      if (state.activeContestId && state.activeProblemId) {
+        loadProblemGeneratorConfig(state.activeContestId, state.activeProblemId, elements.stressGenLang.value);
+      }
+      setStressGenStatus("");
+    });
+  }
+  if (elements.btnReplayStressSeed) {
+    elements.btnReplayStressSeed.addEventListener("click", async () => {
+      if (_lastStressSeed === null) return;
+      if (elements.stressSeedInput) elements.stressSeedInput.value = String(_lastStressSeed);
+      if (elements.stressIterations) elements.stressIterations.value = "1";
+      await runStressTest();
+    });
   }
   if (elements.btnPinStressInput) {
     elements.btnPinStressInput.addEventListener("click", async () => {

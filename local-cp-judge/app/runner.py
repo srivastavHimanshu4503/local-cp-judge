@@ -1298,3 +1298,100 @@ def run_interactive_test(
         _close_stream_quietly(sol_stderr_file)
         _close_stream_quietly(int_stderr_file)
         shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def run_generator_with_seed(
+    gen_cmd: list[str],
+    seed: int,
+    build_dir: Path,
+    *,
+    time_limit_sec: float = 2.0,
+    memory_limit_mb: int = 256,
+    max_output_bytes: int = 256 * 1024,
+) -> tuple[bool, str, str]:
+    """
+    Executes a compiled stress-test generator passing `str(seed)` as argv[1].
+    Returns (success, generated_input_text, error_message).
+    """
+    build_dir.mkdir(parents=True, exist_ok=True)
+    ensure_windows_python_shims(build_dir)
+    run_id = uuid.uuid4().hex[:10]
+    out_path = build_dir / f"gen_{run_id}.in"
+    err_path = build_dir / f"gen_{run_id}.err"
+    try:
+        env = _build_sandboxed_env(build_dir, include_pythonpath=True)
+        returncode, _, _, timed_out, memory_exceeded, output_exceeded = _execute_sandboxed_command(
+            list(gen_cmd) + [str(seed)],
+            cwd=build_dir,
+            env=env,
+            stdin_path=None,
+            stdout_path=out_path,
+            stderr_path=err_path,
+            time_limit_sec=time_limit_sec,
+            memory_limit_mb=memory_limit_mb,
+            max_output_bytes=max_output_bytes,
+        )
+        if timed_out:
+            return False, "", f"Generator Time Limit Exceeded (> {time_limit_sec}s) on seed {seed}."
+        if memory_exceeded:
+            return False, "", f"Generator Memory Limit Exceeded (> {memory_limit_mb} MB) on seed {seed}."
+        if output_exceeded:
+            return False, "", f"Generator Output Limit Exceeded (> {max_output_bytes // 1024} KB) on seed {seed}."
+        if returncode is None or returncode != 0:
+            err_snip = read_file_preview(err_path, 500).strip()
+            return False, "", f"Generator exited with code {returncode} on seed {seed}" + (f": {err_snip}" if err_snip else "")
+        text = out_path.read_text(encoding="utf-8", errors="replace") if out_path.exists() else ""
+        return True, text, ""
+    finally:
+        for p in (out_path, err_path):
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+
+
+def run_command_to_file(
+    run_cmd: list[str],
+    stdin_path: Path,
+    stdout_path: Path,
+    build_dir: Path,
+    *,
+    time_limit_sec: float = 2.0,
+    memory_limit_mb: int = 1024,
+) -> tuple[str, str]:
+    """
+    Runs a command reading from stdin_path and writing full stdout to stdout_path on disk
+    (no 500-byte truncation). Returns (verdict_str, error_summary).
+    """
+    build_dir.mkdir(parents=True, exist_ok=True)
+    ensure_windows_python_shims(build_dir)
+    err_path = build_dir / f"cmd_{uuid.uuid4().hex[:10]}.err"
+    try:
+        env = _build_sandboxed_env(build_dir, include_pythonpath=True)
+        returncode, _, _, timed_out, memory_exceeded, output_exceeded = _execute_sandboxed_command(
+            run_cmd,
+            cwd=build_dir,
+            env=env,
+            stdin_path=stdin_path,
+            stdout_path=stdout_path,
+            stderr_path=err_path,
+            time_limit_sec=time_limit_sec,
+            memory_limit_mb=memory_limit_mb,
+        )
+        if timed_out:
+            return Verdict.TLE.value, f"Time Limit Exceeded (> {time_limit_sec}s)"
+        if memory_exceeded:
+            return Verdict.MLE.value, f"Memory Limit Exceeded (> {memory_limit_mb} MB)"
+        if output_exceeded:
+            return Verdict.RE.value, "Output Limit Exceeded"
+        if returncode is None or returncode != 0:
+            err_snip = read_file_preview(err_path, 400).strip()
+            return Verdict.RE.value, f"Runtime Error (Exit Code {returncode})" + (f": {err_snip}" if err_snip else "")
+        return Verdict.AC.value, ""
+    finally:
+        try:
+            if err_path.exists():
+                err_path.unlink()
+        except OSError:
+            pass

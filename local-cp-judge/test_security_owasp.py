@@ -371,6 +371,34 @@ def run_suite() -> int:
             sc_ib == 200 and not int_b_obj.get("enabled") and "user-a-secret-interactor" not in body_ib,
             "A01 user A interactor leaked to user B",
         )
+        # Cross-user stress generator isolation & CSRF requirement
+        _require(
+            _http_call(
+                base_url,
+                f"/api/problems/{cid}/{pid}/generator",
+                method="PUT",
+                payload={"lang": "python", "enabled": True, "code": "print(1)\n"},
+                opener=opener_a,
+            )[0] == 403,
+            "A01 generator PUT without CSRF accepted",
+        )
+        _require(
+            _http_call(
+                base_url,
+                f"/api/problems/{cid}/{pid}/generator",
+                method="PUT",
+                payload={"lang": "python", "enabled": True, "code": "# user-a-secret-gen\nprint(1)\n"},
+                headers={"X-CSRF-Token": csrf_a},
+                opener=opener_a,
+            )[0] == 200,
+            "A01 user A generator save failed",
+        )
+        sc_gb, body_gb, _ = _http_call(base_url, f"/api/problems/{cid}/{pid}/generator", opener=opener_b)
+        gen_b_obj = json.loads(body_gb)
+        _require(
+            sc_gb == 200 and not gen_b_obj.get("enabled") and "user-a-secret-gen" not in body_gb,
+            "A01 user A generator leaked to user B",
+        )
 
         # Cross-user analytics isolation check
         user_a_hist_dir = test_ws_root / user_a_id / cid / pid
@@ -552,6 +580,17 @@ def run_suite() -> int:
                 opener=opener_a,
             )[0] == 413,
             "A04 checker >1MB not rejected with 413",
+        )
+        _require(
+            _http_call(
+                base_url,
+                f"/api/problems/{cid}/{pid}/generator",
+                method="PUT",
+                payload={"lang": "python", "enabled": True, "code": "x" * (1024 * 1024 + 10)},
+                headers={"X-CSRF-Token": csrf_a},
+                opener=opener_a,
+            )[0] == 413,
+            "A04 generator >1MB not rejected with 413",
         )
         _require(
             _http_call(

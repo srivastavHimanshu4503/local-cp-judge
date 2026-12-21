@@ -1004,6 +1004,156 @@ def main() -> int:
         assert "[I->S] hello" in sse_body and "[S->I] world" in sse_body, sse_body[:600]
         print("Verified v1.3 Interactive Problem Support (parser, AC/DOMjudge/WA/TLE/truncation, API mode isolation, SSE)!")
 
+        # Verify v1.3 Stress Testing UI Upgrades (seeded custom generator, full-file diff >500B, custom checker & interactive stress without reference, generator CE)
+        st_cid, st_pid = "10sep-contest", "A-rabbit-frog-1"
+        # 1) Generator GET/PUT round-trip
+        gen_code = (
+            "import sys\n"
+            "seed = int(sys.argv[1])\n"
+            "print(seed)\n"
+        )
+        sc_gp, gp_data = _request_json(
+            base_url,
+            f"/api/problems/{st_cid}/{st_pid}/generator",
+            method="PUT",
+            payload={"lang": "python", "enabled": True, "code": gen_code},
+            headers={"X-Session-Id": sid},
+        )
+        assert sc_gp == 200 and gp_data["enabled"] is True and gp_data["lang"] == "python"
+        sc_gg, _, body_gg = _get(base_url, f"/api/problems/{st_cid}/{st_pid}/generator", headers={"X-Session-Id": sid})
+        gg_data = json.loads(body_gg.decode("utf-8"))
+        assert sc_gg == 200 and gg_data["enabled"] is True and "seed = int(sys.argv[1])" in gg_data["code"]
+
+        # 2) Full-file mismatch detection BEYOND 500 bytes (preview truncation regression fix!)
+        long_ref_code = (
+            "import sys\n"
+            "s = sys.stdin.read().strip()\n"
+            "print('A' * 650 + '_' + s)\n"
+        )
+        long_sol_code = (
+            "import sys\n"
+            "s = sys.stdin.read().strip()\n"
+            "print('A' * 650 + '_WRONG_' + s)\n"
+        )
+        sc_rc, _ = _request_json(
+            base_url, f"/api/problems/{st_cid}/{st_pid}/code",
+            method="PUT", payload={"lang": "python", "code": long_sol_code},
+            headers={"X-Session-Id": sid},
+        )
+        assert sc_rc == 200
+        # Save brute.py into user's isolated workspace
+        st_ws_dir = USER_WORKSPACES_ROOT / sid / st_cid / st_pid / "workspace"
+        st_ws_dir.mkdir(parents=True, exist_ok=True)
+        (st_ws_dir / "brute.py").write_text(long_ref_code, encoding="utf-8")
+        sc_st_long, st_long = _request_json(
+            base_url,
+            f"/api/problems/{st_cid}/{st_pid}/stress-test",
+            method="POST",
+            payload={
+                "contest_id": st_cid,
+                "problem_id": st_pid,
+                "lang": "python",
+                "brute_ref": "brute.py",
+                "max_iterations": 2,
+                "compare_mode": "exact",
+                "use_generator": True,
+                "seed": 4242,
+            },
+            headers={"X-Session-Id": sid},
+            timeout=30,
+        )
+        assert sc_st_long == 200 and st_long["status"] == "mismatch", f"Expected >500B mismatch, got {st_long}"
+        assert st_long["seed"] == 4242 and st_long["generator_used"] == "custom (python)" and st_long["input_text"].strip() == "4242"
+
+        # 3) Custom checker stress test WITHOUT reference solution
+        sc_chk_put, _ = _request_json(
+            base_url, f"/api/problems/{st_cid}/{st_pid}/checker",
+            method="PUT",
+            payload={
+                "mode": "checker", "lang": "python", "convention": "standard", "enabled": True,
+                "code": (
+                    "import sys\nfrom pathlib import Path\n"
+                    "inp = int(Path(sys.argv[1]).read_text().strip())\n"
+                    "out = int(Path(sys.argv[3]).read_text().strip())\n"
+                    "if out == inp * 2: sys.exit(0)\n"
+                    "sys.stderr.write(f'Expected {inp*2}, got {out}\\n'); sys.exit(1)\n"
+                ),
+            },
+            headers={"X-Session-Id": sid},
+        )
+        assert sc_chk_put == 200
+        _request_json(
+            base_url, f"/api/problems/{st_cid}/{st_pid}/code",
+            method="PUT", payload={"lang": "python", "code": "import sys\nprint(int(sys.stdin.read()) * 3)\n"},
+            headers={"X-Session-Id": sid},
+        )
+        sc_st_chk, st_chk = _request_json(
+            base_url, f"/api/problems/{st_cid}/{st_pid}/stress-test",
+            method="POST",
+            payload={
+                "contest_id": st_cid, "problem_id": st_pid, "lang": "python",
+                "brute_ref": None, "max_iterations": 2, "compare_mode": "custom", "use_generator": True, "seed": 7,
+            },
+            headers={"X-Session-Id": sid},
+            timeout=30,
+        )
+        assert sc_st_chk == 200 and st_chk["status"] == "mismatch" and "Expected 14, got 21" in (st_chk.get("diff_message") or ""), f"Custom checker stress failed: {st_chk}"
+
+        # 4) Interactive stress test WITHOUT reference solution (returns transcript + seed!)
+        sc_int_put, _ = _request_json(
+            base_url, f"/api/problems/{st_cid}/{st_pid}/checker",
+            method="PUT",
+            payload={
+                "mode": "interactive", "lang": "python", "convention": "standard", "enabled": True,
+                "code": (
+                    "import sys\nfrom pathlib import Path\n"
+                    "secret = int(Path(sys.argv[1]).read_text().strip())\n"
+                    "print('GUESS', flush=True)\n"
+                    "ans = int(sys.stdin.readline().strip())\n"
+                    "if ans == secret: sys.exit(0)\n"
+                    "sys.stderr.write(f'bad guess {ans} != {secret}\\n'); sys.exit(1)\n"
+                ),
+            },
+            headers={"X-Session-Id": sid},
+        )
+        assert sc_int_put == 200
+        _request_json(
+            base_url, f"/api/problems/{st_cid}/{st_pid}/code",
+            method="PUT", payload={"lang": "python", "code": "import sys\nsys.stdin.readline()\nprint(999, flush=True)\n"},
+            headers={"X-Session-Id": sid},
+        )
+        sc_st_int, st_int = _request_json(
+            base_url, f"/api/problems/{st_cid}/{st_pid}/stress-test",
+            method="POST",
+            payload={
+                "contest_id": st_cid, "problem_id": st_pid, "lang": "python",
+                "brute_ref": None, "max_iterations": 2, "compare_mode": "interactive", "use_generator": True, "seed": 55,
+            },
+            headers={"X-Session-Id": sid},
+            timeout=30,
+        )
+        assert sc_st_int == 200 and st_int["status"] == "mismatch" and st_int["seed"] == 55, f"Interactive stress failed: {st_int}"
+        assert "[I->S] GUESS" in st_int["interaction_transcript"] and "[S->I] 999" in st_int["interaction_transcript"], st_int
+
+        # 5) Generator CE returns clean error status
+        _request_json(
+            base_url, f"/api/problems/{st_cid}/{st_pid}/generator",
+            method="PUT", payload={"lang": "python", "enabled": True, "code": "def broken(:\n"},
+            headers={"X-Session-Id": sid},
+        )
+        sc_st_gce, st_gce = _request_json(
+            base_url, f"/api/problems/{st_cid}/{st_pid}/stress-test",
+            method="POST",
+            payload={
+                "contest_id": st_cid, "problem_id": st_pid, "lang": "python",
+                "brute_ref": None, "max_iterations": 2, "compare_mode": "interactive", "use_generator": True, "seed": 1,
+            },
+            headers={"X-Session-Id": sid},
+            timeout=30,
+        )
+        assert sc_st_gce == 200 and st_gce["status"] == "error" and "Generator compilation error" in (st_gce.get("message") or ""), st_gce
+        print("Verified v1.3 Stress Testing UI Upgrades (generator API, >500B diff, custom checker, interactive transcript, gen CE)!")
+
         print("ALL ENDPOINTS RETURNED 200 OK CLEANLY!")
         return 0
     finally:

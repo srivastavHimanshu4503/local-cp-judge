@@ -1012,16 +1012,33 @@
                   <i data-lucide="crosshair"></i>
                   <span>Differential Stress Tester</span>
                 </div>
-                <span class="stress-subtitle">Automatically fuzz testcases against a brute-force reference submission to discover edge-case counterexamples.</span>
+                <span class="stress-subtitle">Fuzz testcases with a built-in or seeded custom generator, full-file comparison, custom checkers, or interactive interactors.</span>
               </div>
               <div class="stress-form-row">
                 <div class="stress-field">
                   <label for="stress-ref-select">Reference / Brute Solution</label>
                   <select id="stress-ref-select" class="stress-select"></select>
                 </div>
-                <div class="stress-field" style="max-width: 140px;">
-                  <label for="stress-iterations">Max Iterations</label>
-                  <input id="stress-iterations" type="number" class="stress-input" min="5" max="300" value="50">
+                <div class="stress-field" style="max-width: 170px;">
+                  <label for="stress-compare-mode">Compare Mode</label>
+                  <select id="stress-compare-mode" class="stress-select">
+                    <option value="">Active Mode</option>
+                    <option value="auto">Auto</option>
+                    <option value="exact">Exact</option>
+                    <option value="tokens">Ignore Spaces</option>
+                    <option value="float_1e6">Float 1e-6</option>
+                    <option value="float_1e9">Float 1e-9</option>
+                    <option value="custom">Custom Checker</option>
+                    <option value="interactive">Interactive</option>
+                  </select>
+                </div>
+                <div class="stress-field" style="max-width: 108px;">
+                  <label for="stress-iterations">Iterations</label>
+                  <input id="stress-iterations" type="number" class="stress-input" min="1" max="300" value="50">
+                </div>
+                <div class="stress-field" style="max-width: 132px;">
+                  <label for="stress-seed-input">Seed (optional)</label>
+                  <input id="stress-seed-input" type="number" class="stress-input" placeholder="Random">
                 </div>
                 <div class="stress-field stress-action-field">
                   <button id="btn-run-stress" class="btn btn-judge-all">
@@ -1030,12 +1047,54 @@
                   </button>
                 </div>
               </div>
+
+              <details id="stress-generator-panel" class="stress-gen-panel">
+                <summary class="stress-gen-summary">
+                  <span class="stress-gen-summary-left">
+                    <i data-lucide="code-2" aria-hidden="true"></i>
+                    <span>Custom Generator Script</span>
+                    <span id="stress-gen-active-badge" class="stress-gen-badge" style="display: none;">Active</span>
+                  </span>
+                  <span class="stress-gen-hint">Reads deterministic seed from argv[1]</span>
+                </summary>
+                <div class="stress-gen-body">
+                  <div class="stress-gen-toolbar">
+                    <div class="stress-field" style="max-width: 140px;">
+                      <label for="stress-gen-lang">Language</label>
+                      <select id="stress-gen-lang" class="stress-select">
+                        <option value="python">Python 3</option>
+                        <option value="cpp">C++20</option>
+                        <option value="java">Java</option>
+                      </select>
+                    </div>
+                    <label class="stress-gen-enable-row" for="stress-gen-enabled">
+                      <input type="checkbox" id="stress-gen-enabled">
+                      <span>Use this generator when running stress tests</span>
+                    </label>
+                    <div class="stress-gen-actions">
+                      <button type="button" id="btn-insert-gen-starter" class="btn btn-xs btn-outline-subtle">Insert Starter</button>
+                      <button type="button" id="btn-save-generator" class="btn btn-xs btn-judge-all">Save Generator</button>
+                    </div>
+                  </div>
+                  <textarea id="stress-gen-editor" class="checker-code-editor stress-gen-editor" rows="8" spellcheck="false" placeholder="# Write a seeded generator reading sys.argv[1], or click 'Insert Starter'..."></textarea>
+                  <div id="stress-gen-status" class="checker-modal-status" role="status" aria-live="polite"></div>
+                </div>
+              </details>
             </div>
 
             <div id="stress-results-box" class="stress-results-box" style="display: none;">
               <div class="stress-status-row">
                 <span id="stress-status-badge" class="verdict-badge">Mismatch</span>
                 <span id="stress-status-text" class="stress-status-text">Counterexample found at iteration 14!</span>
+              </div>
+              <div id="stress-meta-row" class="stress-meta-row" style="display: none;">
+                <span id="stress-meta-seed" class="stress-meta-pill"></span>
+                <span id="stress-meta-gen" class="stress-meta-pill"></span>
+                <span id="stress-meta-mode" class="stress-meta-pill"></span>
+                <button type="button" id="btn-replay-stress-seed" class="btn btn-xs btn-outline-subtle" style="display: none;">
+                  <i data-lucide="rotate-ccw"></i>
+                  <span>Replay Seed</span>
+                </button>
               </div>
               <div id="stress-counterexample-details" class="lc-io-container" style="display: none;">
                 <div class="lc-io-group">
@@ -1062,7 +1121,7 @@
                   </div>
                   <pre id="stress-actual-content" class="lc-io-content"></pre>
                 </div>
-                <div class="lc-io-group">
+                <div id="stress-expected-group" class="lc-io-group">
                   <div class="lc-io-header">
                     <span class="lc-io-label">Brute Reference Output (Expected)</span>
                     <button id="btn-copy-stress-expected" class="btn-copy-io" title="Copy expected">
@@ -1076,6 +1135,12 @@
                     <span class="lc-io-label error-title">Diagnostics</span>
                   </div>
                   <div id="stress-diff-content" class="lc-diff-banner"></div>
+                </div>
+                <div id="stress-transcript-group" class="lc-io-group" style="display: none;">
+                  <div class="lc-io-header">
+                    <span class="lc-io-label">Interaction Transcript</span>
+                  </div>
+                  <div id="stress-transcript-content" class="lc-transcript-box"></div>
                 </div>
               </div>
             </div>

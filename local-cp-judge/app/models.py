@@ -288,6 +288,24 @@ class SampleTestCaseUpdate(BaseModel):
     expected_text: str = Field(default="", description="Updated expected output content")
 
 
+class GeneratorConfigResponse(BaseModel):
+    """Per-problem isolated custom stress-test generator script state."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    lang: str = Field(default="python")
+    code: str = Field(default="")
+    enabled: bool = Field(default=False)
+
+
+class GeneratorUpdateRequest(BaseModel):
+    """Payload to save/enable an isolated user stress-test generator script."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    lang: str = Field(default="python")
+    code: str = Field(default="")
+    enabled: bool = Field(default=True)
+
+
 class StressTestRequest(BaseModel):
     """Request to run randomized differential testing against a reference brute-force solution."""
     model_config = ConfigDict(populate_by_name=True)
@@ -297,6 +315,10 @@ class StressTestRequest(BaseModel):
     lang: str = Field(default="python", description="Language of optimal solution to test")
     brute_ref: Optional[str] = Field(default=None, description="Reference brute-force submission path")
     max_iterations: int = Field(default=50, description="Maximum randomized iterations to execute")
+    compare_mode: Optional[str] = Field(default=None, description="Optional compare mode override ('auto', 'exact', 'tokens', 'float_1e6', 'float_1e9', 'custom', 'interactive')")
+    float_tolerance: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    use_generator: bool = Field(default=True, description="Use saved custom generator if enabled")
+    seed: Optional[int] = Field(default=None, description="Optional base seed for reproducible counterexamples")
 
 
 class StressTestResult(BaseModel):
@@ -310,6 +332,10 @@ class StressTestResult(BaseModel):
     expected_output: Optional[str] = Field(default=None, description="Brute-force reference output")
     diff_message: Optional[str] = Field(default=None, description="Explanation of discrepancy")
     message: Optional[str] = Field(default=None, description="Human-readable summary status")
+    seed: Optional[int] = Field(default=None, description="Seed used for this run or failing iteration")
+    generator_used: str = Field(default="", description="Generator label, e.g. 'builtin' or 'custom (python)'")
+    compare_mode: str = Field(default="", description="Effective compare mode used")
+    interaction_transcript: str = Field(default="", description="Bounded interactive protocol transcript if applicable")
 
 
 class TestCaseResult(BaseModel):

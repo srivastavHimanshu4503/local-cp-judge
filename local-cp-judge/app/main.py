@@ -67,6 +67,8 @@ from app.models import (
     CustomTestCaseCreate,
     CustomTestCaseItem,
     FetchStatementResult,
+    GeneratorConfigResponse,
+    GeneratorUpdateRequest,
     ImportStatementRequest,
     JudgeRunRequest,
     JudgeSummary,
@@ -85,6 +87,7 @@ from app.models import (
     StressTestResult,
     SubmissionRecord,
     SystemStatus,
+    TestCaseInfo,
     UserStatePayload,
     Verdict,
 )
@@ -105,7 +108,9 @@ from app.runner import (
     check_toolchains,
     compile_source,
     load_config,
+    run_command_to_file,
     run_custom_input,
+    run_generator_with_seed,
     run_interactive_test,
     run_single_test,
 )
@@ -500,6 +505,12 @@ _INTERACTOR_LANG_FILENAMES = {
     "java": "Interactor.java",
     "cpp": "interactor.cpp",
 }
+_GENERATOR_LANG_FILENAMES = {
+    "python": "gen.py",
+    "java": "Gen.java",
+    "cpp": "gen.cpp",
+}
+_MAX_STRESS_INPUT_BYTES = 256 * 1024
 _CHECKER_MODES = frozenset({"checker", "interactive"})
 _CHECKER_CONVENTIONS = frozenset({"standard", "domjudge"})
 _ALLOWED_COMPARE_MODES = frozenset({"auto", "exact", "tokens", "float", "float_1e6", "float_1e9", "custom", "interactive"})
@@ -574,6 +585,59 @@ def _save_checker_meta(checker_dir: Path, *, enabled: bool, lang: str, conventio
         "convention": convention,
         "mode": safe_mode,
     }
+    try:
+        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp_path, meta_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _get_stress_dir(
+    contest_id: str,
+    problem_id: str,
+    session_id: Optional[str] = None,
+    prob: Optional[ProblemMeta] = None,
+) -> Path:
+    """Returns isolated per-session directory for user-saved stress-test generator scripts."""
+    clean_cid = _validate_safe_component(contest_id, "contest_id")
+    clean_pid = _validate_safe_component(problem_id, "problem_id")
+    sid = _sanitize_session_id(session_id, allow_registered_user=True)
+    is_prac = (prob.is_practice if prob else False) or is_practice_contest_id(clean_cid)
+    if is_prac:
+        stress_dir = _resolve_contained(USER_WORKSPACES_ROOT, sid or "default", clean_cid, clean_pid, "stress")
+    elif sid:
+        stress_dir = _resolve_contained(USER_WORKSPACES_ROOT, sid, clean_cid, clean_pid, "stress")
+    else:
+        stress_dir = _resolve_contained(WORKSPACES_ROOT, clean_cid, clean_pid, "workspace", "stress")
+    stress_dir.mkdir(parents=True, exist_ok=True)
+    return stress_dir
+
+
+def _load_generator_meta(stress_dir: Path) -> dict[str, Any]:
+    meta_path = stress_dir / "generator_meta.json"
+    default_meta = {"enabled": False, "lang": "python"}
+    if not meta_path.exists() or not meta_path.is_file():
+        return default_meta
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(raw, dict):
+            return default_meta
+        lang = str(raw.get("lang", "python")).lower().strip()
+        if lang not in _GENERATOR_LANG_FILENAMES:
+            lang = "python"
+        return {"enabled": bool(raw.get("enabled", False)), "lang": lang}
+    except Exception:
+        return default_meta
+
+
+def _save_generator_meta(stress_dir: Path, *, enabled: bool, lang: str) -> None:
+    meta_path = stress_dir / "generator_meta.json"
+    tmp_path = stress_dir / f".generator_meta.{uuid.uuid4().hex[:8]}.tmp"
+    payload = {"enabled": bool(enabled), "lang": lang}
     try:
         tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         os.replace(tmp_path, meta_path)
@@ -4094,6 +4158,56 @@ def _compare_stress_outputs(actual_out: str, expected_out: str) -> tuple[bool, s
     return False, "Outputs differ"
 
 
+@app.get("/api/problems/{contest_id}/{problem_id}/generator", response_model=GeneratorConfigResponse)
+def get_problem_generator(
+    contest_id: str,
+    problem_id: str,
+    lang: Optional[str] = Query(default=None),
+    session_id: Optional[str] = Depends(get_session_id),
+) -> GeneratorConfigResponse:
+    """Returns isolated user custom stress-test generator settings and source code."""
+    _, prob = get_contest_and_problem(contest_id, problem_id)
+    stress_dir = _get_stress_dir(contest_id, prob.problem_id, session_id, prob=prob)
+    meta = _load_generator_meta(stress_dir)
+    lang_key = _resolve_supported_lang(lang) if lang is not None else meta["lang"]
+    src_path = stress_dir / _GENERATOR_LANG_FILENAMES.get(lang_key, "gen.py")
+    code = src_path.read_text(encoding="utf-8", errors="replace") if (src_path.exists() and src_path.is_file()) else ""
+    return GeneratorConfigResponse(
+        lang=lang_key,
+        code=code,
+        enabled=bool(meta["enabled"]) and (lang_key == meta["lang"]),
+    )
+
+
+@app.put("/api/problems/{contest_id}/{problem_id}/generator", response_model=GeneratorConfigResponse)
+def update_problem_generator(
+    contest_id: str,
+    problem_id: str,
+    payload: GeneratorUpdateRequest,
+    session_id: Optional[str] = Depends(get_session_id),
+) -> GeneratorConfigResponse:
+    """Persists a user-authored stress-test generator inside the user's isolated directory."""
+    _enforce_text_byte_limit(payload.code, MAX_CODE_BYTES, "Generator code")
+    _, prob = get_contest_and_problem(contest_id, problem_id)
+    stress_dir = _get_stress_dir(contest_id, prob.problem_id, session_id, prob=prob)
+    lang_key = _resolve_supported_lang(payload.lang)
+    if payload.enabled and not (payload.code or "").strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot enable an empty generator script.",
+        )
+    src_path = stress_dir / _GENERATOR_LANG_FILENAMES[lang_key]
+    src_path.write_text(payload.code or "", encoding="utf-8", errors="replace")
+    _save_generator_meta(stress_dir, enabled=bool(payload.enabled), lang=lang_key)
+    audit_security_event(
+        "stress_generator_updated",
+        severity="info",
+        detail=f"Updated stress generator ({lang_key}, enabled={bool(payload.enabled)}).",
+        extra={"contest_id": contest_id, "problem_id": prob.problem_id},
+    )
+    return GeneratorConfigResponse(lang=lang_key, code=payload.code or "", enabled=bool(payload.enabled))
+
+
 @app.post("/api/problems/{contest_id}/{problem_id}/stress-test", response_model=StressTestResult)
 async def run_stress_test(
     contest_id: str,
@@ -4102,20 +4216,33 @@ async def run_stress_test(
     session_id: Optional[str] = Depends(get_session_id),
 ):
     """
-    Executes automated randomized differential testing comparing user solution
-    against a reference brute-force solution until discrepancy or max iterations.
+    Executes automated randomized differential testing with full-file comparison,
+    optional seeded custom generator (gen.py/gen.cpp/Gen.java), custom checkers,
+    and direct interactive interactor support.
     """
     _, prob = get_contest_and_problem(contest_id, problem_id)
     sid = session_id if isinstance(session_id, str) else None
     prob_dir, workspace_dir, build_dir, custom_dir = get_problem_dirs(
         contest_id, prob.problem_id, sid, prob=prob
     )
+    checker_dir = _get_checker_dir(contest_id, prob.problem_id, sid, prob=prob)
+    stress_dir = _get_stress_dir(contest_id, prob.problem_id, sid, prob=prob)
     cfg = load_config()
+
+    # 0. Resolve comparison settings (honors auto/custom/interactive/float/tokens/exact)
+    eff_compare_mode, eff_abs_tol, eff_rel_tol, eff_case_sensitive, checker_meta = _resolve_compare_settings(
+        prob,
+        payload.compare_mode,
+        payload.float_tolerance,
+        checker_dir,
+    )
+    require_ref = eff_compare_mode not in ("custom", "interactive")
 
     raw_user_lang = (payload.lang or "python").lower().strip()
     if raw_user_lang not in LANG_FILENAMES:
         return StressTestResult(
             status="error",
+            compare_mode=eff_compare_mode,
             message=f"Unsupported language '{payload.lang}'. Supported: Python, Java, C++.",
         )
     user_lang = _resolve_supported_lang(raw_user_lang)
@@ -4125,221 +4252,344 @@ async def run_stress_test(
     if not user_source.exists():
         return StressTestResult(
             status="error",
+            compare_mode=eff_compare_mode,
             message=f"User solution not found at {user_source.name}. Please write or save your solution first.",
         )
 
-    # 1. Compile User Solution
-    user_compile = await asyncio.to_thread(
-        compile_source,
-        user_source,
-        user_lang,
-        build_dir,
-        prob.memory_limit_mb,
-        cfg,
-    )
-    if not user_compile.success:
-        return StressTestResult(
-            status="error",
-            message=f"Compilation error in user solution:\n{user_compile.error}",
-        )
+    base_seed = payload.seed if payload.seed is not None else random.randint(1, 2_000_000_000)
+    stress_work = build_dir / f"stress_{uuid.uuid4().hex[:10]}"
+    stress_work.mkdir(parents=True, exist_ok=True)
+    generator_used = "builtin"
 
-    # 2. Locate Reference Solution candidates
-    sub_dir = prob_dir / "submissions"
-    ref_candidates: list[Path] = []
-
-    if payload.brute_ref:
-        clean_ref = payload.brute_ref.replace("\\", "/").strip().lstrip("/")
-        stripped_sub = clean_ref[12:] if clean_ref.startswith("submissions/") else clean_ref
-        if prob.is_practice:
-            try:
-                ref_candidates.append(_resolve_reference_source(prob_dir, prob, clean_ref))
-            except HTTPException:
-                pass
-        if not ref_candidates:
-            ws_root = workspace_dir.resolve()
-            prob_root = prob_dir.resolve()
-            sub_root = sub_dir.resolve()
-            for base_root, cand in [
-                (ws_root, workspace_dir / clean_ref),
-                (prob_root, prob_dir / clean_ref),
-                (sub_root, sub_dir / clean_ref),
-                (sub_root, sub_dir / stripped_sub),
-                (prob_root, prob_dir / stripped_sub),
-            ]:
-                try:
-                    resolved_cand = cand.resolve()
-                    if (
-                        resolved_cand.is_relative_to(base_root)
-                        and resolved_cand.exists()
-                        and resolved_cand.is_file()
-                        and not resolved_cand.is_symlink()
-                    ):
-                        ref_candidates.append(resolved_cand)
-                        break
-                except OSError:
-                    continue
-            if not ref_candidates and (".." in clean_ref or ":" in clean_ref):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Illegal path traversal attempt in brute_ref.",
-                )
-
-    if not ref_candidates:
-        # Check workspace first for custom brute force
-        for w_cand in [
-            workspace_dir / "brute.py",
-            workspace_dir / "brute.cpp",
-            workspace_dir / "Brute.java",
-            workspace_dir / "solution_brute.py",
-            workspace_dir / "ref.py",
-        ]:
-            if w_cand.exists() and w_cand.is_file():
-                ref_candidates.append(w_cand)
-
-        if prob.is_practice:
-            for orig_str in prob.source_file_map.values():
-                op = Path(orig_str)
-                if op.exists() and op.is_file():
-                    ref_candidates.append(op)
-
-        # Collect all viable reference files under submissions/ (or solutions/ fallback)
-        sub_files: list[tuple[bool, int, int, Path]] = []
-        for ref_root in (sub_dir, prob_dir / "solutions"):
-            if ref_root.exists():
-                for f in ref_root.rglob("*"):
-                    if f.is_file() and not f.name.startswith("._") and f.suffix.lower() in EXTENSION_TO_LANG:
-                        is_accepted = "accepted" in [p.lower() for p in f.parts]
-                        f_ext = f.suffix.lower()
-                        f_lang = EXTENSION_TO_LANG.get(f_ext, "")
-                        # Prioritize matching user language, then Python, then Java
-                        lang_score = 0
-                        if f_lang == user_lang:
-                            lang_score = 3
-                        elif f_lang == "python":
-                            lang_score = 2
-                        elif f_lang == "java":
-                            lang_score = 1
-                        # Prefer canonical ref.py / solution.py first
-                        canonical_score = 1 if f.name.lower() in ("ref.py", "solution.py", "ref.java", "brute.py", "brute.java") else 0
-                        sub_files.append((is_accepted, lang_score, canonical_score, f))
-
-        # Sort: accepted first, then highest lang score, then canonical filename
-        sub_files.sort(key=lambda x: (1 if x[0] else 0, x[1], x[2]), reverse=True)
-        for _, _, _, f in sub_files:
-            ref_candidates.append(f)
-
-    if not ref_candidates:
-        return StressTestResult(
-            status="error",
-            message="No brute-force or reference submission found for differential testing on this problem.",
-        )
-
-    # 3. Compile Reference Solution (try candidates until one compiles successfully)
-    ref_compile = None
-    ref_path = None
-    ref_build_dir = build_dir / "ref_build"
-    ref_build_dir.mkdir(parents=True, exist_ok=True)
-
-    for cand_path in ref_candidates:
-        cand_ext = cand_path.suffix.lower()
-        cand_lang = EXTENSION_TO_LANG.get(cand_ext, "")
-        if not cand_lang:
-            continue
-        c_res = await asyncio.to_thread(
+    try:
+        # 1. Compile User Solution
+        user_compile = await asyncio.to_thread(
             compile_source,
-            cand_path,
-            cand_lang,
-            ref_build_dir,
+            user_source,
+            user_lang,
+            build_dir,
             prob.memory_limit_mb,
             cfg,
         )
-        if c_res.success:
-            ref_compile = c_res
-            ref_path = cand_path
-            break
-
-    if not ref_compile or not ref_path:
-        return StressTestResult(
-            status="error",
-            message=f"Failed to compile reference solution from available candidates ({ref_candidates[0].name}).",
-        )
-
-    # 4. Run Iterations
-    iterations = max(1, min(payload.max_iterations, 300))
-    valid_tested = 0
-    max_attempts = iterations * 2
-
-    for it in range(1, max_attempts + 1):
-        if valid_tested >= iterations:
-            break
-
-        test_input = _generate_stress_input(prob_dir, workspace_dir, it, custom_dir=custom_dir)
-
-        # Run reference solution first (acts as the oracle)
-        ref_res: CustomRunResult = await asyncio.to_thread(
-            run_custom_input,
-            ref_compile.run_cmd,
-            test_input,
-            ref_build_dir,
-            prob.time_limit_sec,
-            prob.memory_limit_mb,
-            cfg.max_preview_bytes,
-        )
-
-        # If reference solution did not succeed (e.g. invalid input for problem), skip
-        if ref_res.verdict != Verdict.AC.value:
-            continue
-
-        valid_tested += 1
-
-        # Run user solution
-        user_res: CustomRunResult = await asyncio.to_thread(
-            run_custom_input,
-            user_compile.run_cmd,
-            test_input,
-            build_dir,
-            prob.time_limit_sec,
-            prob.memory_limit_mb,
-            cfg.max_preview_bytes,
-        )
-
-        # Check if user solution failed while reference succeeded
-        if user_res.verdict != Verdict.AC.value:
+        if not user_compile.success:
             return StressTestResult(
-                status="mismatch",
-                iteration=valid_tested,
-                input_text=test_input[:1000],
-                actual_output=user_res.stdout_preview or user_res.stderr_preview,
-                expected_output=ref_res.stdout_preview,
-                diff_message=f"User solution encountered {user_res.verdict} on valid testcase #{valid_tested} (Reference gave AC)",
-                message=f"Failed on testcase #{valid_tested} with {user_res.verdict}",
+                status="error",
+                seed=base_seed,
+                compare_mode=eff_compare_mode,
+                message=f"Compilation error in user solution:\n{user_compile.error}",
             )
 
-        # Compare outputs
-        is_match, diff_msg = _compare_stress_outputs(user_res.stdout_preview, ref_res.stdout_preview)
-        if not is_match:
-            return StressTestResult(
-                status="mismatch",
-                iteration=valid_tested,
-                input_text=test_input[:1000],
-                actual_output=user_res.stdout_preview,
-                expected_output=ref_res.stdout_preview,
-                diff_message=diff_msg,
-                message=f"Discrepancy found on iteration #{valid_tested}!",
+        # 2. Compile Custom Checker / Interactive Interactor if active
+        checker_cmd: Optional[list[str]] = None
+        checker_convention = checker_meta.get("convention", "standard")
+        checker_build_dir: Optional[Path] = None
+        if eff_compare_mode in ("custom", "interactive"):
+            is_int = eff_compare_mode == "interactive"
+            chk_lang = checker_meta.get("lang", "python")
+            chk_mode = "interactive" if is_int else "checker"
+            chk_src = checker_dir / _get_checker_filename(chk_lang, chk_mode)
+            if not chk_src.exists() or not chk_src.is_file() or not chk_src.read_text(encoding="utf-8", errors="replace").strip():
+                label = "interactor" if is_int else "custom checker"
+                return StressTestResult(
+                    status="error",
+                    seed=base_seed,
+                    compare_mode=eff_compare_mode,
+                    message=f"{eff_compare_mode.title()} mode selected, but no {label} script is saved.",
+                )
+            checker_build_dir = stress_work / "checker_build"
+            chk_compile = await asyncio.to_thread(
+                compile_source,
+                chk_src,
+                chk_lang,
+                checker_build_dir,
+                512,
+                cfg,
+            )
+            if not chk_compile.success:
+                return StressTestResult(
+                    status="error",
+                    seed=base_seed,
+                    compare_mode=eff_compare_mode,
+                    message=f"{'Interactor' if is_int else 'Custom checker'} compilation error:\n{chk_compile.error}",
+                )
+            checker_cmd = chk_compile.run_cmd
+
+        # 3. Compile Optional Saved Custom Generator
+        gen_cmd: Optional[list[str]] = None
+        gen_build_dir: Optional[Path] = None
+        if payload.use_generator:
+            gen_meta = _load_generator_meta(stress_dir)
+            if gen_meta.get("enabled"):
+                gen_lang = gen_meta.get("lang", "python")
+                gen_src = stress_dir / _GENERATOR_LANG_FILENAMES.get(gen_lang, "gen.py")
+                if gen_src.exists() and gen_src.is_file() and gen_src.read_text(encoding="utf-8", errors="replace").strip():
+                    gen_build_dir = stress_work / "gen_build"
+                    gen_compile = await asyncio.to_thread(
+                        compile_source,
+                        gen_src,
+                        gen_lang,
+                        gen_build_dir,
+                        256,
+                        cfg,
+                    )
+                    if not gen_compile.success:
+                        return StressTestResult(
+                            status="error",
+                            seed=base_seed,
+                            compare_mode=eff_compare_mode,
+                            generator_used=f"custom ({gen_lang})",
+                            message=f"Generator compilation error:\n{gen_compile.error}",
+                        )
+                    gen_cmd = gen_compile.run_cmd
+                    generator_used = f"custom ({gen_lang})"
+
+        # 4. Locate & Compile Reference Solution (optional for custom checker / interactive)
+        ref_compile = None
+        ref_path: Optional[Path] = None
+        ref_build_dir = stress_work / "ref_build"
+        if eff_compare_mode != "interactive" and (require_ref or bool(payload.brute_ref)):
+            sub_dir = prob_dir / "submissions"
+            ref_candidates: list[Path] = []
+            if payload.brute_ref:
+                clean_ref = payload.brute_ref.replace("\\", "/").strip().lstrip("/")
+                stripped_sub = clean_ref[12:] if clean_ref.startswith("submissions/") else clean_ref
+                if prob.is_practice:
+                    try:
+                        ref_candidates.append(_resolve_reference_source(prob_dir, prob, clean_ref))
+                    except HTTPException:
+                        pass
+                if not ref_candidates:
+                    ws_root = workspace_dir.resolve()
+                    prob_root = prob_dir.resolve()
+                    sub_root = sub_dir.resolve()
+                    for base_root, cand in [
+                        (ws_root, workspace_dir / clean_ref),
+                        (prob_root, prob_dir / clean_ref),
+                        (sub_root, sub_dir / clean_ref),
+                        (sub_root, sub_dir / stripped_sub),
+                        (prob_root, prob_dir / stripped_sub),
+                    ]:
+                        try:
+                            resolved_cand = cand.resolve()
+                            if (
+                                resolved_cand.is_relative_to(base_root)
+                                and resolved_cand.exists()
+                                and resolved_cand.is_file()
+                                and not resolved_cand.is_symlink()
+                            ):
+                                ref_candidates.append(resolved_cand)
+                                break
+                        except OSError:
+                            continue
+                    if not ref_candidates and (".." in clean_ref or ":" in clean_ref):
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Illegal path traversal attempt in brute_ref.",
+                        )
+
+            if not ref_candidates and require_ref:
+                for w_cand in [
+                    workspace_dir / "brute.py",
+                    workspace_dir / "brute.cpp",
+                    workspace_dir / "Brute.java",
+                    workspace_dir / "solution_brute.py",
+                    workspace_dir / "ref.py",
+                ]:
+                    if w_cand.exists() and w_cand.is_file():
+                        ref_candidates.append(w_cand)
+
+                if prob.is_practice:
+                    for orig_str in prob.source_file_map.values():
+                        op = Path(orig_str)
+                        if op.exists() and op.is_file():
+                            ref_candidates.append(op)
+
+                sub_files: list[tuple[bool, int, int, Path]] = []
+                for ref_root in (sub_dir, prob_dir / "solutions"):
+                    if ref_root.exists():
+                        for f in ref_root.rglob("*"):
+                            if f.is_file() and not f.name.startswith("._") and f.suffix.lower() in EXTENSION_TO_LANG:
+                                is_accepted = "accepted" in [p.lower() for p in f.parts]
+                                f_lang = EXTENSION_TO_LANG.get(f.suffix.lower(), "")
+                                lang_score = 3 if f_lang == user_lang else (2 if f_lang == "python" else (1 if f_lang == "java" else 0))
+                                canonical_score = 1 if f.name.lower() in ("ref.py", "solution.py", "ref.java", "brute.py", "brute.java") else 0
+                                sub_files.append((is_accepted, lang_score, canonical_score, f))
+
+                sub_files.sort(key=lambda x: (1 if x[0] else 0, x[1], x[2]), reverse=True)
+                for _, _, _, f in sub_files:
+                    ref_candidates.append(f)
+
+            if not ref_candidates and require_ref:
+                return StressTestResult(
+                    status="error",
+                    seed=base_seed,
+                    generator_used=generator_used,
+                    compare_mode=eff_compare_mode,
+                    message="No brute-force or reference submission found for differential testing on this problem.",
+                )
+
+            if ref_candidates:
+                ref_build_dir.mkdir(parents=True, exist_ok=True)
+                for cand_path in ref_candidates:
+                    cand_lang = EXTENSION_TO_LANG.get(cand_path.suffix.lower(), "")
+                    if not cand_lang:
+                        continue
+                    c_res = await asyncio.to_thread(
+                        compile_source,
+                        cand_path,
+                        cand_lang,
+                        ref_build_dir,
+                        prob.memory_limit_mb,
+                        cfg,
+                    )
+                    if c_res.success:
+                        ref_compile = c_res
+                        ref_path = cand_path
+                        break
+                if (not ref_compile or not ref_path) and require_ref:
+                    return StressTestResult(
+                        status="error",
+                        seed=base_seed,
+                        generator_used=generator_used,
+                        compare_mode=eff_compare_mode,
+                        message=f"Failed to compile reference solution from available candidates ({ref_candidates[0].name}).",
+                    )
+
+        # 5. Execute Iterations (full-file disk comparison; no 500-byte preview truncation!)
+        iterations = max(1, min(payload.max_iterations, 300))
+        valid_tested = 0
+        max_attempts = iterations * 2
+        stress_in_path = stress_work / "case.in"
+        ref_out_path = stress_work / "ref.out"
+        empty_ans_path = stress_work / "empty.ans"
+        empty_ans_path.write_text("", encoding="utf-8")
+
+        for it in range(1, max_attempts + 1):
+            if valid_tested >= iterations:
+                break
+
+            case_seed = base_seed + it - 1
+            if gen_cmd is not None and gen_build_dir is not None:
+                ok_gen, test_input, gen_err = await asyncio.to_thread(
+                    run_generator_with_seed,
+                    gen_cmd,
+                    case_seed,
+                    gen_build_dir,
+                    time_limit_sec=2.0,
+                    memory_limit_mb=256,
+                    max_output_bytes=_MAX_STRESS_INPUT_BYTES,
+                )
+                if not ok_gen:
+                    return StressTestResult(
+                        status="error",
+                        iteration=valid_tested,
+                        seed=case_seed,
+                        generator_used=generator_used,
+                        compare_mode=eff_compare_mode,
+                        message=gen_err,
+                    )
+            else:
+                test_input = _generate_stress_input(prob_dir, workspace_dir, it, custom_dir=custom_dir)
+
+            stress_in_path.write_text(test_input, encoding="utf-8", errors="replace")
+
+            # Run reference oracle to full disk file when available
+            ans_path_for_test = empty_ans_path
+            if ref_compile is not None and eff_compare_mode != "interactive":
+                ref_verdict, _ = await asyncio.to_thread(
+                    run_command_to_file,
+                    ref_compile.run_cmd,
+                    stress_in_path,
+                    ref_out_path,
+                    ref_build_dir,
+                    time_limit_sec=prob.time_limit_sec,
+                    memory_limit_mb=prob.memory_limit_mb,
+                )
+                if ref_verdict != Verdict.AC.value:
+                    continue
+                ans_path_for_test = ref_out_path
+
+            valid_tested += 1
+            tc = TestCaseInfo(
+                name=f"stress/{valid_tested}",
+                suite="custom",
+                in_path=str(stress_in_path.resolve()),
+                ans_path=str(ans_path_for_test.resolve()),
+                input_size_bytes=stress_in_path.stat().st_size,
             )
 
-    if valid_tested == 0:
-        return StressTestResult(
-            status="error",
-            iteration=0,
-            message=f"Reference solution ({ref_path.name}) failed on generated inputs. Add a custom workspace/gen.py generator for this problem.",
-        )
+            if eff_compare_mode == "interactive" and checker_cmd is not None:
+                res = await asyncio.to_thread(
+                    run_interactive_test,
+                    user_compile.run_cmd,
+                    checker_cmd,
+                    tc,
+                    build_dir,
+                    convention=checker_convention,
+                    time_limit_sec=prob.time_limit_sec,
+                    memory_limit_mb=prob.memory_limit_mb,
+                    max_preview_bytes=cfg.max_preview_bytes,
+                    interactor_build_dir=checker_build_dir,
+                )
+            else:
+                res = await asyncio.to_thread(
+                    run_single_test,
+                    user_compile.run_cmd,
+                    tc,
+                    build_dir,
+                    prob.time_limit_sec,
+                    prob.memory_limit_mb,
+                    cfg.max_preview_bytes,
+                    compare_mode=eff_compare_mode,
+                    abs_tol=eff_abs_tol,
+                    rel_tol=eff_rel_tol,
+                    case_sensitive=eff_case_sensitive,
+                    checker_cmd=checker_cmd,
+                    checker_convention=checker_convention,
+                    checker_build_dir=checker_build_dir,
+                )
 
-    return StressTestResult(
-        status="passed",
-        iteration=valid_tested,
-        message=f"Passed all {valid_tested} randomized stress test iterations against {ref_path.name} with zero discrepancies!",
-    )
+            if res.verdict != Verdict.AC.value:
+                return StressTestResult(
+                    status="mismatch",
+                    iteration=valid_tested,
+                    input_text=test_input[:2000],
+                    actual_output=res.actual_preview or res.stderr_preview,
+                    expected_output=res.expected_preview if ref_compile is not None else "",
+                    diff_message=res.diff_message,
+                    message=f"{res.verdict} found on iteration #{valid_tested} (seed {case_seed})!",
+                    seed=case_seed,
+                    generator_used=generator_used,
+                    compare_mode=eff_compare_mode,
+                    interaction_transcript=res.interaction_transcript,
+                )
+
+        if valid_tested == 0:
+            ref_label = ref_path.name if ref_path else "reference"
+            return StressTestResult(
+                status="error",
+                iteration=0,
+                seed=base_seed,
+                generator_used=generator_used,
+                compare_mode=eff_compare_mode,
+                message=f"Reference solution ({ref_label}) failed on generated inputs. Enable a custom generator above for this problem.",
+            )
+
+        target_desc = (
+            "interactor"
+            if eff_compare_mode == "interactive"
+            else (f"{ref_path.name}" if ref_path else "custom checker")
+        )
+        return StressTestResult(
+            status="passed",
+            iteration=valid_tested,
+            seed=base_seed,
+            generator_used=generator_used,
+            compare_mode=eff_compare_mode,
+            message=f"Passed all {valid_tested} stress test iterations against {target_desc} (mode: {eff_compare_mode}, generator: {generator_used}, seed: {base_seed})!",
+        )
+    finally:
+        shutil.rmtree(stress_work, ignore_errors=True)
 
 
 # =====================================================================
