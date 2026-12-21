@@ -1154,6 +1154,65 @@ def main() -> int:
         assert sc_st_gce == 200 and st_gce["status"] == "error" and "Generator compilation error" in (st_gce.get("message") or ""), st_gce
         print("Verified v1.3 Stress Testing UI Upgrades (generator API, >500B diff, custom checker, interactive transcript, gen CE)!")
 
+        # Verify Custom CP Snippet Library CRUD API
+        sc_sn_c, sn_created = _request_json(
+            base_url,
+            "/api/snippets",
+            method="POST",
+            payload={"title": "Lazy SegTree", "lang": "cpp", "category": "Data Structures", "code": "struct SegTree {};\n"},
+            headers={"X-Session-Id": sid},
+        )
+        assert sc_sn_c == 201 and sn_created["title"] == "Lazy SegTree" and sn_created["lang"] == "cpp", sn_created
+        sn_id = sn_created["id"]
+
+        sc_sn_py, _ = _request_json(
+            base_url,
+            "/api/snippets",
+            method="POST",
+            payload={"title": "Py Fast IO", "lang": "python", "category": "Template", "code": "import sys\n"},
+            headers={"X-Session-Id": sid},
+        )
+        assert sc_sn_py == 201
+
+        sc_sn_l, _, body_sn_l = _get(base_url, "/api/snippets?lang=cpp", headers={"X-Session-Id": sid})
+        sn_list = json.loads(body_sn_l.decode("utf-8"))
+        assert sc_sn_l == 200 and len(sn_list["snippets"]) == 1 and sn_list["snippets"][0]["id"] == sn_id, sn_list
+
+        sc_sn_u, sn_upd = _request_json(
+            base_url,
+            f"/api/snippets/{sn_id}",
+            method="PUT",
+            payload={"title": "Lazy SegTree v2", "lang": "cpp", "category": "DS", "code": "struct SegTree { int n; };\n"},
+            headers={"X-Session-Id": sid},
+        )
+        assert sc_sn_u == 200 and sn_upd["title"] == "Lazy SegTree v2", sn_upd
+
+        sc_sn_bad, _ = _request_json(
+            base_url,
+            "/api/snippets",
+            method="POST",
+            payload={"title": "", "lang": "cpp", "category": "DS", "code": "int x;\n"},
+            headers={"X-Session-Id": sid},
+        )
+        assert sc_sn_bad == 400
+
+        sc_sn_d, sn_del = _request_json(
+            base_url,
+            f"/api/snippets/{sn_id}",
+            method="DELETE",
+            headers={"X-Session-Id": sid},
+        )
+        assert sc_sn_d == 200 and sn_del.get("deleted") is True
+
+        sc_sn_404, _ = _request_json(
+            base_url,
+            f"/api/snippets/{sn_id}",
+            method="DELETE",
+            headers={"X-Session-Id": sid},
+        )
+        assert sc_sn_404 == 404
+        print("Verified Custom CP Snippet Library CRUD API (POST/GET/PUT/DELETE, lang filter, 400/404)!")
+
         print("ALL ENDPOINTS RETURNED 200 OK CLEANLY!")
         return 0
     finally:

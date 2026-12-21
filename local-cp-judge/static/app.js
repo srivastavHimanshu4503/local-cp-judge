@@ -405,6 +405,24 @@ const elements = {
   btnCommandPalette: document.getElementById("btn-command-palette"),
   btnOpenVisualizer: document.getElementById("btn-open-visualizer"),
   snippetSelect: document.getElementById("snippet-select"),
+  snippetsModal: document.getElementById("snippets-modal"),
+  btnCloseSnippetsModal: document.getElementById("btn-close-snippets-modal"),
+  btnCloseSnippetsDone: document.getElementById("btn-close-snippets-done"),
+  snippetsSearchInput: document.getElementById("snippets-search-input"),
+  btnNewSnippet: document.getElementById("btn-new-snippet"),
+  snippetsList: document.getElementById("snippets-list"),
+  snippetTitleInput: document.getElementById("snippet-title-input"),
+  snippetLangSelect: document.getElementById("snippet-lang-select"),
+  snippetCategoryInput: document.getElementById("snippet-category-input"),
+  snippetCodeEditor: document.getElementById("snippet-code-editor"),
+  btnDeleteSnippet: document.getElementById("btn-delete-snippet"),
+  btnInsertSnippetModal: document.getElementById("btn-insert-snippet-modal"),
+  btnSaveSnippet: document.getElementById("btn-save-snippet"),
+  snippetsModalStatus: document.getElementById("snippets-modal-status"),
+  snippetsCountNote: document.getElementById("snippets-count-note"),
+  snippetsImportFile: document.getElementById("snippets-import-file"),
+  btnImportSnippets: document.getElementById("btn-import-snippets"),
+  btnExportSnippets: document.getElementById("btn-export-snippets"),
   btnCopySubmitExt: document.getElementById("btn-copy-submit-ext"),
   btnExportSolved: document.getElementById("btn-export-solved"),
   visualizerModal: document.getElementById("visualizer-modal"),
@@ -4033,6 +4051,7 @@ async function selectProblem(problemId) {
   populateReferenceSelector(problem.reference_submissions);
   populateStressRefSelector(problem.reference_submissions);
   loadProblemGeneratorConfig(state.activeContestId, problemId);
+  loadCustomSnippets();
 
   // Load sample tests & custom tests for this problem
   state.sampleTests = [];
@@ -6222,13 +6241,23 @@ const CP_SNIPPETS = {
   },
 };
 
-function insertCpSnippet(snippetKey) {
-  const pack = CP_SNIPPETS[snippetKey];
-  if (!pack || state.isReferenceMode) return;
-  const lang = normalizeSupportedLang(state.activeLang);
-  const text = pack[lang] || pack.python || "";
-  if (!text) return;
+const BUILTIN_SNIPPET_LABELS = [
+  { key: "fastio", label: "Fast I/O Template" },
+  { key: "bsearch", label: "Binary Search" },
+  { key: "bfs_dfs", label: "Graph BFS / DFS" },
+  { key: "dijkstra", label: "Dijkstra Shortest Path" },
+  { key: "dsu", label: "DSU (Union-Find)" },
+  { key: "prefix", label: "2D / 1D Prefix Sum" },
+];
 
+state.customSnippets = state.customSnippets || [];
+let _snippetsMaxCount = 100;
+let _snippetsFilterLang = "all";
+let _activeSnippetEditId = null;
+let _snippetsOpenerEl = null;
+
+function insertTextIntoActiveEditor(text) {
+  if (!text || state.isReferenceMode) return;
   if (state.monacoEditor) {
     const selection = state.monacoEditor.getSelection();
     state.monacoEditor.executeEdits("cp-snippet", [{ range: selection, text, forceMoveMarkers: true }]);
@@ -6247,6 +6276,286 @@ function insertCpSnippet(snippetKey) {
     elements.saveIndicator.className = "save-indicator saving";
   }
   saveCodeToDisk();
+}
+
+function insertCpSnippet(snippetKey) {
+  if (snippetKey === "__manage__") {
+    openSnippetsModal();
+    return;
+  }
+  if (snippetKey.startsWith("custom:")) {
+    const id = snippetKey.slice(7);
+    const found = (state.customSnippets || []).find((s) => s.id === id);
+    if (found) insertTextIntoActiveEditor(found.code);
+    return;
+  }
+  const pack = CP_SNIPPETS[snippetKey];
+  if (!pack || state.isReferenceMode) return;
+  const lang = normalizeSupportedLang(state.activeLang);
+  const text = pack[lang] || pack.python || "";
+  insertTextIntoActiveEditor(text);
+}
+
+function renderSnippetSelectMenu() {
+  if (!elements.snippetSelect) return;
+  const activeLang = normalizeSupportedLang(state.activeLang);
+  const langLabel = activeLang === "cpp" ? "C++" : activeLang === "java" ? "Java" : "Python";
+  elements.snippetSelect.innerHTML = "";
+
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "+ Snippet";
+  elements.snippetSelect.appendChild(placeholder);
+
+  const builtGroup = document.createElement("optgroup");
+  builtGroup.label = "Built-in";
+  BUILTIN_SNIPPET_LABELS.forEach(({ key, label }) => {
+    const opt = document.createElement("option");
+    opt.value = key;
+    opt.textContent = label;
+    builtGroup.appendChild(opt);
+  });
+  elements.snippetSelect.appendChild(builtGroup);
+
+  const matchingCustom = (state.customSnippets || []).filter((s) => s.lang === activeLang);
+  if (matchingCustom.length > 0) {
+    const myGroup = document.createElement("optgroup");
+    myGroup.label = `My Snippets (${langLabel})`;
+    matchingCustom.forEach((s) => {
+      const opt = document.createElement("option");
+      opt.value = `custom:${s.id}`;
+      opt.textContent = s.title;
+      myGroup.appendChild(opt);
+    });
+    elements.snippetSelect.appendChild(myGroup);
+  }
+
+  const manageOpt = document.createElement("option");
+  manageOpt.value = "__manage__";
+  manageOpt.textContent = "Manage My Snippets…";
+  elements.snippetSelect.appendChild(manageOpt);
+}
+
+async function loadCustomSnippets() {
+  try {
+    const res = await fetch("/api/snippets");
+    if (!res.ok) return;
+    const data = await res.json();
+    state.customSnippets = Array.isArray(data.snippets) ? data.snippets : [];
+    _snippetsMaxCount = typeof data.max_snippets === "number" ? data.max_snippets : 100;
+    renderSnippetSelectMenu();
+    if (elements.snippetsCountNote) {
+      elements.snippetsCountNote.textContent = `${state.customSnippets.length} / ${_snippetsMaxCount} snippets saved per user`;
+    }
+    if (elements.snippetsModal && elements.snippetsModal.style.display !== "none") {
+      renderSnippetsModalList();
+    }
+  } catch (e) {}
+}
+
+function setSnippetsModalStatus(msg, kind = "") {
+  if (!elements.snippetsModalStatus) return;
+  if (!msg) {
+    elements.snippetsModalStatus.textContent = "";
+    elements.snippetsModalStatus.className = "checker-modal-status";
+    return;
+  }
+  elements.snippetsModalStatus.textContent = msg;
+  elements.snippetsModalStatus.className = `checker-modal-status${kind ? " is-" + kind : ""}`;
+}
+
+function resetSnippetForm() {
+  _activeSnippetEditId = null;
+  if (elements.snippetTitleInput) elements.snippetTitleInput.value = "";
+  if (elements.snippetLangSelect) elements.snippetLangSelect.value = normalizeSupportedLang(state.activeLang);
+  if (elements.snippetCategoryInput) elements.snippetCategoryInput.value = "Custom";
+  if (elements.snippetCodeEditor) elements.snippetCodeEditor.value = "";
+  if (elements.btnDeleteSnippet) elements.btnDeleteSnippet.style.display = "none";
+  setSnippetsModalStatus("");
+  renderSnippetsModalList();
+}
+
+function selectSnippetForEdit(item) {
+  _activeSnippetEditId = item.id;
+  if (elements.snippetTitleInput) elements.snippetTitleInput.value = item.title || "";
+  if (elements.snippetLangSelect) elements.snippetLangSelect.value = item.lang || "cpp";
+  if (elements.snippetCategoryInput) elements.snippetCategoryInput.value = item.category || "Custom";
+  if (elements.snippetCodeEditor) elements.snippetCodeEditor.value = item.code || "";
+  if (elements.btnDeleteSnippet) elements.btnDeleteSnippet.style.display = "inline-flex";
+  setSnippetsModalStatus("");
+  renderSnippetsModalList();
+}
+
+function renderSnippetsModalList() {
+  if (!elements.snippetsList) return;
+  const q = ((elements.snippetsSearchInput && elements.snippetsSearchInput.value) || "").trim().toLowerCase();
+  const list = (state.customSnippets || []).filter((item) => {
+    if (_snippetsFilterLang !== "all" && item.lang !== _snippetsFilterLang) return false;
+    if (!q) return true;
+    return `${item.title} ${item.category} ${item.lang}`.toLowerCase().includes(q);
+  });
+
+  elements.snippetsList.innerHTML = "";
+  if (elements.snippetsCountNote) {
+    elements.snippetsCountNote.textContent = `${(state.customSnippets || []).length} / ${_snippetsMaxCount} snippets saved per user`;
+  }
+  if (list.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "snippets-empty";
+    empty.textContent = (state.customSnippets || []).length === 0
+      ? "No custom snippets yet. Write one on the right and click Save Snippet."
+      : "No snippets match this filter.";
+    elements.snippetsList.appendChild(empty);
+    return;
+  }
+
+  list.forEach((item) => {
+    const card = document.createElement("div");
+    card.className = `snippet-list-item${item.id === _activeSnippetEditId ? " active" : ""}`;
+
+    const top = document.createElement("div");
+    top.className = "snippet-item-top";
+    const titleEl = document.createElement("span");
+    titleEl.className = "snippet-item-title";
+    titleEl.textContent = item.title;
+    const badge = document.createElement("span");
+    badge.className = "snippet-lang-badge";
+    badge.textContent = item.lang === "cpp" ? "C++" : item.lang === "java" ? "Java" : "Py";
+    top.append(titleEl, badge);
+
+    const bottom = document.createElement("div");
+    bottom.className = "snippet-item-bottom";
+    const catEl = document.createElement("span");
+    catEl.textContent = item.category || "Custom";
+    const actions = document.createElement("span");
+    actions.className = "snippet-item-actions";
+    const insBtn = document.createElement("button");
+    insBtn.type = "button";
+    insBtn.className = "btn btn-xs btn-outline-subtle";
+    insBtn.textContent = "Insert";
+    insBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      insertTextIntoActiveEditor(item.code);
+      closeSnippetsModal();
+    });
+    actions.appendChild(insBtn);
+    bottom.append(catEl, actions);
+
+    card.append(top, bottom);
+    card.addEventListener("click", () => selectSnippetForEdit(item));
+    elements.snippetsList.appendChild(card);
+  });
+}
+
+async function openSnippetsModal() {
+  if (!elements.snippetsModal) return;
+  _snippetsOpenerEl = document.activeElement;
+  elements.snippetsModal.style.display = "flex";
+  refreshIcons();
+  await loadCustomSnippets();
+  if (!_activeSnippetEditId) resetSnippetForm();
+  else renderSnippetsModalList();
+  if (elements.snippetTitleInput) elements.snippetTitleInput.focus();
+}
+
+function closeSnippetsModal() {
+  if (!elements.snippetsModal) return;
+  elements.snippetsModal.style.display = "none";
+  if (_snippetsOpenerEl && typeof _snippetsOpenerEl.focus === "function") {
+    try { _snippetsOpenerEl.focus(); } catch (e) {}
+  }
+  _snippetsOpenerEl = null;
+}
+
+async function saveSnippetFromModal() {
+  const title = ((elements.snippetTitleInput && elements.snippetTitleInput.value) || "").trim();
+  const lang = (elements.snippetLangSelect && elements.snippetLangSelect.value) || "cpp";
+  const category = ((elements.snippetCategoryInput && elements.snippetCategoryInput.value) || "Custom").trim() || "Custom";
+  const code = (elements.snippetCodeEditor && elements.snippetCodeEditor.value) || "";
+  if (elements.btnSaveSnippet) elements.btnSaveSnippet.disabled = true;
+  setSnippetsModalStatus("Saving snippet...");
+  try {
+    const isUpdate = Boolean(_activeSnippetEditId);
+    const url = isUpdate ? `/api/snippets/${encodeURIComponent(_activeSnippetEditId)}` : "/api/snippets";
+    const res = await fetch(url, {
+      method: isUpdate ? "PUT" : "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, lang, category, code }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setSnippetsModalStatus(data.detail || `Failed to save snippet (HTTP ${res.status}).`, "error");
+      return;
+    }
+    _activeSnippetEditId = data.id;
+    if (elements.btnDeleteSnippet) elements.btnDeleteSnippet.style.display = "inline-flex";
+    await loadCustomSnippets();
+    setSnippetsModalStatus(isUpdate ? "Snippet updated." : "Snippet saved to your library.", "success");
+  } catch (err) {
+    setSnippetsModalStatus(`Failed to save snippet: ${err.message}`, "error");
+  } finally {
+    if (elements.btnSaveSnippet) elements.btnSaveSnippet.disabled = false;
+  }
+}
+
+async function deleteActiveSnippet() {
+  if (!_activeSnippetEditId) return;
+  try {
+    const res = await fetch(`/api/snippets/${encodeURIComponent(_activeSnippetEditId)}`, { method: "DELETE" });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setSnippetsModalStatus(data.detail || `Delete failed (HTTP ${res.status}).`, "error");
+      return;
+    }
+    await loadCustomSnippets();
+    resetSnippetForm();
+    setSnippetsModalStatus("Snippet deleted.", "success");
+  } catch (err) {
+    setSnippetsModalStatus(`Delete failed: ${err.message}`, "error");
+  }
+}
+
+function exportCustomSnippetsJson() {
+  const payload = (state.customSnippets || []).map((s) => ({
+    title: s.title,
+    lang: s.lang,
+    category: s.category || "Custom",
+    code: s.code,
+  }));
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "local-cp-judge-snippets.json";
+  a.click();
+  URL.revokeObjectURL(a.href);
+  setSnippetsModalStatus(`Exported ${payload.length} snippet(s).`, "success");
+}
+
+async function importCustomSnippetsJson(file) {
+  if (!file) return;
+  try {
+    const parsed = JSON.parse(await file.text());
+    if (!Array.isArray(parsed)) throw new Error("Expected a JSON array of snippets.");
+    let imported = 0;
+    for (const item of parsed.slice(0, _snippetsMaxCount)) {
+      if (!item || typeof item !== "object") continue;
+      const res = await fetch("/api/snippets", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: String(item.title || "").trim(),
+          lang: String(item.lang || "cpp").trim().toLowerCase(),
+          category: String(item.category || "Imported").trim(),
+          code: String(item.code || ""),
+        }),
+      });
+      if (res.ok) imported++;
+    }
+    await loadCustomSnippets();
+    setSnippetsModalStatus(`Imported ${imported} snippet(s).`, imported > 0 ? "success" : "error");
+  } catch (err) {
+    setSnippetsModalStatus(`Import failed: ${err.message}`, "error");
+  }
 }
 
 function detectVisualizerCategory() {
@@ -6314,6 +6623,7 @@ function buildCommandPaletteItems(query) {
     { type: "action", badge: "VIZ", title: "Open AlgoLens DSA Visualizer (Graphs / DP / Recursion)", meta: "Visualizer", run: () => openVisualizerModal() },
     { type: "action", badge: "LIST", title: "Open Contest Completion Checklist", meta: "Checklist", run: () => openChecklistModalTab("all") },
     { type: "action", badge: "STAT", title: "Open Topic & SM-2 Analytics", meta: "Analytics", run: () => openChecklistModalTab("analytics") },
+    { type: "action", badge: "CODE", title: "Manage Custom Snippets…", meta: "Snippets", run: () => openSnippetsModal() },
     { type: "action", badge: "MOCK", title: "Generate Fresh 4-Question Mock Quiz", meta: "Mock Quiz", run: () => generateNewMockQuiz() },
     { type: "action", badge: "ZIP", title: "Export All Solved Solutions (.zip)", meta: "Backup", run: () => exportSolvedArchive() },
   ];
@@ -6653,6 +6963,48 @@ function initEventListeners() {
       }
     });
   }
+  if (elements.btnCloseSnippetsModal) elements.btnCloseSnippetsModal.addEventListener("click", closeSnippetsModal);
+  if (elements.btnCloseSnippetsDone) elements.btnCloseSnippetsDone.addEventListener("click", closeSnippetsModal);
+  if (elements.snippetsModal) {
+    elements.snippetsModal.addEventListener("click", (e) => {
+      if (e.target === elements.snippetsModal) closeSnippetsModal();
+    });
+  }
+  if (elements.btnNewSnippet) elements.btnNewSnippet.addEventListener("click", resetSnippetForm);
+  if (elements.btnSaveSnippet) elements.btnSaveSnippet.addEventListener("click", saveSnippetFromModal);
+  if (elements.btnDeleteSnippet) elements.btnDeleteSnippet.addEventListener("click", deleteActiveSnippet);
+  if (elements.btnInsertSnippetModal) {
+    elements.btnInsertSnippetModal.addEventListener("click", () => {
+      const code = (elements.snippetCodeEditor && elements.snippetCodeEditor.value) || "";
+      if (!code.trim()) {
+        setSnippetsModalStatus("Nothing to insert yet.", "error");
+        return;
+      }
+      insertTextIntoActiveEditor(code);
+      closeSnippetsModal();
+    });
+  }
+  if (elements.snippetsSearchInput) {
+    elements.snippetsSearchInput.addEventListener("input", renderSnippetsModalList);
+  }
+  if (elements.snippetsModal) {
+    elements.snippetsModal.querySelectorAll(".snippet-filter-pill").forEach((pill) => {
+      pill.addEventListener("click", () => {
+        _snippetsFilterLang = pill.getAttribute("data-lang") || "all";
+        elements.snippetsModal.querySelectorAll(".snippet-filter-pill").forEach((p) => p.classList.toggle("active", p === pill));
+        renderSnippetsModalList();
+      });
+    });
+  }
+  if (elements.btnExportSnippets) elements.btnExportSnippets.addEventListener("click", exportCustomSnippetsJson);
+  if (elements.btnImportSnippets && elements.snippetsImportFile) {
+    elements.btnImportSnippets.addEventListener("click", () => elements.snippetsImportFile.click());
+    elements.snippetsImportFile.addEventListener("change", (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (file) importCustomSnippetsJson(file);
+      e.target.value = "";
+    });
+  }
   if (elements.btnExportSolved) {
     elements.btnExportSolved.addEventListener("click", exportSolvedArchive);
   }
@@ -6912,6 +7264,7 @@ function initEventListeners() {
       state.activeRefPath = null;
       elements.refSubmissionSelect.value = "";
       updateRestoreOriginalButton();
+      renderSnippetSelectMenu();
       scheduleUserStateSave(500);
       await loadActiveCode(true);
     });

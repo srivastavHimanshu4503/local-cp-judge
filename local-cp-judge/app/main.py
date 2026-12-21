@@ -83,6 +83,9 @@ from app.models import (
     ResetWorkspaceRequest,
     SampleTestCaseItem,
     SampleTestCaseUpdate,
+    SnippetItem,
+    SnippetListResponse,
+    SnippetUpsertRequest,
     StressTestRequest,
     StressTestResult,
     SubmissionRecord,
@@ -1210,6 +1213,194 @@ def save_user_state(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(exc))
     return UserStatePayload.model_validate(saved)
+
+
+# =====================================================================
+# Custom CP Snippet Library (Per-User Isolated CRUD API)
+# =====================================================================
+
+MAX_SNIPPETS = 100
+MAX_SNIPPET_TITLE_LEN = 80
+MAX_SNIPPET_CATEGORY_LEN = 40
+MAX_SNIPPET_CODE_BYTES = 64 * 1024
+MAX_SNIPPETS_TOTAL_BYTES = 512 * 1024
+_SAFE_SNIPPET_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
+
+
+def _get_snippets_file(session_id: Optional[str]) -> Optional[Path]:
+    sid = _sanitize_session_id(session_id, allow_registered_user=True)
+    if not sid:
+        return None
+    user_dir = _resolve_contained(USER_WORKSPACES_ROOT, sid)
+    user_dir.mkdir(parents=True, exist_ok=True)
+    return user_dir / "snippets.json"
+
+
+def _load_snippets_list(snippets_file: Path) -> list[dict[str, Any]]:
+    if not snippets_file.exists() or not snippets_file.is_file():
+        return []
+    try:
+        raw = json.loads(snippets_file.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(raw, list):
+            return []
+        cleaned: list[dict[str, Any]] = []
+        for item in raw[:MAX_SNIPPETS]:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("id", "")).strip()
+            title = str(item.get("title", "")).strip()
+            lang = str(item.get("lang", "")).strip().lower()
+            code = str(item.get("code", ""))
+            if not _SAFE_SNIPPET_ID_RE.match(sid) or not title or lang not in LANG_FILENAMES:
+                continue
+            cleaned.append({
+                "id": sid,
+                "title": title[:MAX_SNIPPET_TITLE_LEN],
+                "lang": lang,
+                "category": (str(item.get("category", "Custom")).strip() or "Custom")[:MAX_SNIPPET_CATEGORY_LEN],
+                "code": code,
+                "updated_at": int(item.get("updated_at") or 0),
+            })
+        return cleaned
+    except Exception:
+        return []
+
+
+def _save_snippets_list(snippets_file: Path, items: list[dict[str, Any]]) -> None:
+    encoded = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded.encode("utf-8")) > MAX_SNIPPETS_TOTAL_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Snippet library exceeds {MAX_SNIPPETS_TOTAL_BYTES // 1024} KB total limit.",
+        )
+    tmp_path = snippets_file.parent / f".snippets.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp_path.write_text(encoded, encoding="utf-8")
+        os.replace(tmp_path, snippets_file)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _validate_snippet_payload(payload: SnippetUpsertRequest) -> tuple[str, str, str, str]:
+    title = (payload.title or "").strip()
+    if not title:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Snippet title cannot be empty.")
+    if len(title) > MAX_SNIPPET_TITLE_LEN:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Snippet title must be at most {MAX_SNIPPET_TITLE_LEN} characters.",
+        )
+    lang_raw = (payload.lang or "").strip().lower()
+    if lang_raw not in LANG_FILENAMES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported snippet language. Supported: 'python', 'cpp', 'java'.",
+        )
+    lang_key = _resolve_supported_lang(lang_raw)
+    category = (payload.category or "Custom").strip() or "Custom"
+    category = category[:MAX_SNIPPET_CATEGORY_LEN]
+    code = payload.code or ""
+    if not code.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Snippet code cannot be empty.")
+    _enforce_text_byte_limit(code, MAX_SNIPPET_CODE_BYTES, "Snippet code")
+    return title, lang_key, category, code
+
+
+@app.get("/api/snippets", response_model=SnippetListResponse)
+def list_custom_snippets(
+    lang: Optional[str] = Query(default=None),
+    session_id: Optional[str] = Depends(get_session_id),
+) -> SnippetListResponse:
+    """Lists caller's saved custom CP snippets (optionally filtered by language)."""
+    snippets_file = _get_snippets_file(session_id)
+    if snippets_file is None:
+        return SnippetListResponse(snippets=[], max_snippets=MAX_SNIPPETS)
+    items = _load_snippets_list(snippets_file)
+    if lang is not None and lang.strip():
+        norm_lang = _resolve_supported_lang(lang.strip().lower())
+        items = [it for it in items if it["lang"] == norm_lang]
+    items.sort(key=lambda x: (-int(x.get("updated_at") or 0), x["title"].lower()))
+    return SnippetListResponse(snippets=[SnippetItem(**it) for it in items], max_snippets=MAX_SNIPPETS)
+
+
+@app.post("/api/snippets", response_model=SnippetItem, status_code=status.HTTP_201_CREATED)
+def create_custom_snippet(
+    payload: SnippetUpsertRequest,
+    session_id: Optional[str] = Depends(get_session_id),
+) -> SnippetItem:
+    """Creates a new per-user custom CP code snippet."""
+    snippets_file = _get_snippets_file(session_id)
+    if snippets_file is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Active session required to save snippets.")
+    title, lang_key, category, code = _validate_snippet_payload(payload)
+    items = _load_snippets_list(snippets_file)
+    if len(items) >= MAX_SNIPPETS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Snippet library limit reached ({MAX_SNIPPETS} snippets max).",
+        )
+    now_ms = int(time.time() * 1000)
+    new_item = {
+        "id": f"snp_{uuid.uuid4().hex[:12]}",
+        "title": title,
+        "lang": lang_key,
+        "category": category,
+        "code": code,
+        "updated_at": now_ms,
+    }
+    items.append(new_item)
+    _save_snippets_list(snippets_file, items)
+    return SnippetItem(**new_item)
+
+
+@app.put("/api/snippets/{snippet_id}", response_model=SnippetItem)
+def update_custom_snippet(
+    snippet_id: str,
+    payload: SnippetUpsertRequest,
+    session_id: Optional[str] = Depends(get_session_id),
+) -> SnippetItem:
+    """Updates an existing snippet owned by the caller."""
+    if not _SAFE_SNIPPET_ID_RE.match(snippet_id):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid snippet ID.")
+    snippets_file = _get_snippets_file(session_id)
+    if snippets_file is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Active session required to update snippets.")
+    title, lang_key, category, code = _validate_snippet_payload(payload)
+    items = _load_snippets_list(snippets_file)
+    now_ms = int(time.time() * 1000)
+    for it in items:
+        if it["id"] == snippet_id:
+            it["title"] = title
+            it["lang"] = lang_key
+            it["category"] = category
+            it["code"] = code
+            it["updated_at"] = now_ms
+            _save_snippets_list(snippets_file, items)
+            return SnippetItem(**it)
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Snippet not found.")
+
+
+@app.delete("/api/snippets/{snippet_id}")
+def delete_custom_snippet(
+    snippet_id: str,
+    session_id: Optional[str] = Depends(get_session_id),
+) -> dict[str, Any]:
+    """Deletes an existing snippet owned by the caller."""
+    if not _SAFE_SNIPPET_ID_RE.match(snippet_id):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid snippet ID.")
+    snippets_file = _get_snippets_file(session_id)
+    if snippets_file is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Active session required to delete snippets.")
+    items = _load_snippets_list(snippets_file)
+    remaining = [it for it in items if it["id"] != snippet_id]
+    if len(remaining) == len(items):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Snippet not found.")
+    _save_snippets_list(snippets_file, remaining)
+    return {"deleted": True, "id": snippet_id}
 
 
 @app.get("/api/checklist", response_model=ChecklistPayload)

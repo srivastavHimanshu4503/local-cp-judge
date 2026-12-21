@@ -564,12 +564,15 @@
           <div class="editor-tabbar-right">
             <select id="snippet-select" class="select-compact select-snippet" title="Insert CP Code Snippet at Cursor">
               <option value="">+ Snippet</option>
-              <option value="fastio">Fast I/O Template</option>
-              <option value="bsearch">Binary Search</option>
-              <option value="bfs_dfs">Graph BFS / DFS</option>
-              <option value="dijkstra">Dijkstra Shortest Path</option>
-              <option value="dsu">DSU (Union-Find)</option>
-              <option value="prefix">2D / 1D Prefix Sum</option>
+              <optgroup label="Built-in">
+                <option value="fastio">Fast I/O Template</option>
+                <option value="bsearch">Binary Search</option>
+                <option value="bfs_dfs">Graph BFS / DFS</option>
+                <option value="dijkstra">Dijkstra Shortest Path</option>
+                <option value="dsu">DSU (Union-Find)</option>
+                <option value="prefix">2D / 1D Prefix Sum</option>
+              </optgroup>
+              <option value="__manage__">Manage My Snippets…</option>
             </select>
 
             <button type="button" id="btn-copy-submit-ext" class="btn-tab-action btn-ext-submit-tab" style="display: none;" title="Save, Copy Code &amp; Open Codeforces/CSES Submit Page">
@@ -1707,6 +1710,80 @@
         <div class="practice-footer-actions">
           <button type="button" id="btn-close-checker-cancel" class="btn btn-outline-subtle">Cancel</button>
           <button type="button" id="btn-save-checker" class="btn btn-judge-all">Save Checker</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Custom CP Snippet Library Modal -->
+  <div id="snippets-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="snippets-modal-title" style="display: none;">
+    <div class="modal-card modal-card-wide snippets-modal-card">
+      <div class="modal-header">
+        <div class="modal-title">
+          <i data-lucide="braces" aria-hidden="true"></i>
+          <span id="snippets-modal-title">Custom CP Snippet Library</span>
+        </div>
+        <button type="button" id="btn-close-snippets-modal" class="btn-icon" title="Close" aria-label="Close snippets library">
+          <i data-lucide="x" aria-hidden="true"></i>
+        </button>
+      </div>
+      <div class="modal-body modal-body-tall">
+        <div class="snippets-modal-grid">
+          <div class="snippets-sidebar">
+            <div class="snippets-search-row">
+              <input type="search" id="snippets-search-input" class="stress-input" placeholder="Search snippets..." aria-label="Search custom snippets">
+              <button type="button" id="btn-new-snippet" class="btn btn-xs btn-judge-all" title="Create new snippet">+ New</button>
+            </div>
+            <div class="snippets-filter-pills" role="group" aria-label="Filter snippets by language">
+              <button type="button" class="snippet-filter-pill active" data-lang="all">All</button>
+              <button type="button" class="snippet-filter-pill" data-lang="cpp">C++</button>
+              <button type="button" class="snippet-filter-pill" data-lang="python">Python</button>
+              <button type="button" class="snippet-filter-pill" data-lang="java">Java</button>
+            </div>
+            <div id="snippets-list" class="snippets-list"></div>
+          </div>
+
+          <div class="snippets-editor-pane">
+            <div class="snippets-form-row">
+              <div class="checker-field" style="flex: 2; min-width: 160px;">
+                <label for="snippet-title-input">Title</label>
+                <input type="text" id="snippet-title-input" class="stress-input" maxlength="80" placeholder="e.g. Segment Tree (Lazy)">
+              </div>
+              <div class="checker-field" style="min-width: 110px;">
+                <label for="snippet-lang-select">Language</label>
+                <select id="snippet-lang-select" class="checker-select">
+                  <option value="cpp">C++20</option>
+                  <option value="python">Python 3</option>
+                  <option value="java">Java</option>
+                </select>
+              </div>
+              <div class="checker-field" style="flex: 1; min-width: 110px;">
+                <label for="snippet-category-input">Category</label>
+                <input type="text" id="snippet-category-input" class="stress-input" maxlength="40" placeholder="Graphs / DP">
+              </div>
+            </div>
+            <div class="checker-editor-wrap">
+              <label for="snippet-code-editor" class="checker-editor-label">Snippet Code</label>
+              <textarea id="snippet-code-editor" class="checker-code-editor snippets-code-editor" rows="12" spellcheck="false" placeholder="Paste your reusable template code here..."></textarea>
+            </div>
+            <div class="snippets-editor-actions">
+              <button type="button" id="btn-delete-snippet" class="btn btn-xs btn-outline-subtle" style="display: none;">Delete</button>
+              <div class="snippets-editor-actions-right">
+                <button type="button" id="btn-insert-snippet-modal" class="btn btn-xs btn-outline-subtle">Insert into Editor</button>
+                <button type="button" id="btn-save-snippet" class="btn btn-xs btn-judge-all">Save Snippet</button>
+              </div>
+            </div>
+            <div id="snippets-modal-status" class="checker-modal-status" role="status" aria-live="polite"></div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer checklist-modal-footer">
+        <span id="snippets-count-note" class="checklist-persist-note">0 / 100 snippets saved per user</span>
+        <div class="practice-footer-actions">
+          <input type="file" id="snippets-import-file" accept=".json,application/json" style="display: none;">
+          <button type="button" id="btn-import-snippets" class="btn btn-xs btn-outline-subtle">Import JSON</button>
+          <button type="button" id="btn-export-snippets" class="btn btn-xs btn-outline-subtle">Export JSON</button>
+          <button type="button" id="btn-close-snippets-done" class="btn btn-outline-subtle">Done</button>
         </div>
       </div>
     </div>

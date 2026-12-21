@@ -606,6 +606,36 @@ class UserStatePayload(BaseModel):
     updated_at: Optional[int] = None
 
 
+class SnippetItem(BaseModel):
+    """Saved custom competitive programming code snippet stored per user."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    title: str
+    lang: str
+    category: str = Field(default="Custom")
+    code: str
+    updated_at: int = 0
+
+
+class SnippetUpsertRequest(BaseModel):
+    """Payload to create or update a custom CP code snippet."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    title: str
+    lang: str
+    category: str = Field(default="Custom")
+    code: str
+
+
+class SnippetListResponse(BaseModel):
+    """List of caller's saved custom snippets with capacity metadata."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    snippets: list[SnippetItem] = Field(default_factory=list)
+    max_snippets: int = 100
+
+
 class AnalyticsOverview(BaseModel):
     """High-level KPI summary across all contests, practice sheets, submissions, and SM-2 queue."""
     model_config = ConfigDict(populate_by_name=True)

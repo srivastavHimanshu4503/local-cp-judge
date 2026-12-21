@@ -399,6 +399,42 @@ def run_suite() -> int:
             sc_gb == 200 and not gen_b_obj.get("enabled") and "user-a-secret-gen" not in body_gb,
             "A01 user A generator leaked to user B",
         )
+        # Cross-user Custom CP Snippet Library isolation & CSRF requirement
+        _require(
+            _http_call(
+                base_url,
+                "/api/snippets",
+                method="POST",
+                payload={"title": "No CSRF", "lang": "cpp", "category": "Custom", "code": "int x;\n"},
+                opener=opener_a,
+            )[0] == 403,
+            "A01 snippet POST without CSRF accepted",
+        )
+        sc_sna, body_sna, _ = _http_call(
+            base_url,
+            "/api/snippets",
+            method="POST",
+            payload={"title": "User A Secret", "lang": "cpp", "category": "Secret", "code": "// user-a-secret-snippet\n"},
+            headers={"X-CSRF-Token": csrf_a},
+            opener=opener_a,
+        )
+        _require(sc_sna == 201, f"A01 user A snippet create failed ({sc_sna})")
+        sna_id = json.loads(body_sna)["id"]
+        sc_snb, body_snb, _ = _http_call(base_url, "/api/snippets", opener=opener_b)
+        _require(
+            sc_snb == 200 and "user-a-secret-snippet" not in body_snb and "User A Secret" not in body_snb,
+            "A01 user A snippet leaked to user B",
+        )
+        _require(
+            _http_call(
+                base_url,
+                f"/api/snippets/{sna_id}",
+                method="DELETE",
+                headers={"X-CSRF-Token": csrf_b},
+                opener=opener_b,
+            )[0] == 404,
+            "A01 user B able to delete user A snippet",
+        )
 
         # Cross-user analytics isolation check
         user_a_hist_dir = test_ws_root / user_a_id / cid / pid
@@ -591,6 +627,17 @@ def run_suite() -> int:
                 opener=opener_a,
             )[0] == 413,
             "A04 generator >1MB not rejected with 413",
+        )
+        _require(
+            _http_call(
+                base_url,
+                "/api/snippets",
+                method="POST",
+                payload={"title": "Huge Snippet", "lang": "cpp", "category": "Test", "code": "x" * (64 * 1024 + 10)},
+                headers={"X-CSRF-Token": csrf_a},
+                opener=opener_a,
+            )[0] == 413,
+            "A04 snippet >64KB not rejected with 413",
         )
         _require(
             _http_call(
